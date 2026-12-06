@@ -20,6 +20,7 @@ const ChatContextSelector: React.FC<ChatContextSelectorProps> = ({
   disabled = false,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
+  const [openUpward, setOpenUpward] = useState(true);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
 
@@ -36,6 +37,20 @@ const ChatContextSelector: React.FC<ChatContextSelectorProps> = ({
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
+
+  // Calculate dropdown direction when opening
+  useEffect(() => {
+    if (isOpen && buttonRef.current && dropdownRef.current) {
+      const buttonRect = buttonRef.current.getBoundingClientRect();
+      const dropdownHeight = 380; // Approximate max height (max-h-64 = 256px + padding + border)
+      const spaceBelow = window.innerHeight - buttonRect.bottom;
+      const spaceAbove = buttonRect.top;
+      
+      // Open downward if there's more space below, or if not enough space above
+      const shouldOpenUpward = spaceAbove > dropdownHeight && spaceAbove > spaceBelow;
+      setOpenUpward(shouldOpenUpward);
+    }
+  }, [isOpen]);
 
   const handleSelect = (context: ChatContext) => {
     if (!disabled) {
@@ -86,7 +101,10 @@ const ChatContextSelector: React.FC<ChatContextSelectorProps> = ({
       </button>
 
       {isOpen && (
-        <div className="absolute bottom-full mb-2 left-0 right-0 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden z-50 animate-slide-up">
+        <div 
+          className={`absolute ${openUpward ? 'bottom-full mb-2' : 'top-full mt-2'} left-0 right-0 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden z-50 animate-slide-${openUpward ? 'up' : 'down'}`}
+          style={{ maxHeight: '256px' }}
+        >
           <div className="p-2 max-h-64 overflow-y-auto">
             {CHAT_CONTEXTS.map((config) => {
               const available = isContextAvailable(config);
