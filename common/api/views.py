@@ -1,10 +1,15 @@
 """API views for Clinical Insights and Counselling Sessions."""
 
 from rest_framework import viewsets, status, filters
-from rest_framework.decorators import action
+from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.response import Response
+from rest_framework.permissions import AllowAny
 from django.db.models import Count
 from django.utils import timezone
+from django.conf import settings
+import requests
+import json
+import os
 
 from common.models import ClinicalInsight, CounsellingSession
 from .serializers import (
@@ -45,12 +50,17 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
         if min_confidence:
             queryset = queryset.filter(confidence_score__gte=float(min_confidence))
 
+        # Filter by user
+        user = self.request.user
+        if user.is_authenticated:
+            queryset = queryset.filter(user=user)
+
         return queryset
 
     def perform_create(self, serializer):
         """Create insight with optional embedding."""
         embedding = serializer.validated_data.pop('embedding', None)
-        insight = serializer.save()
+        insight = serializer.save(user=self.request.user if self.request.user.is_authenticated else None)
         if embedding:
             insight.set_embedding(embedding)
             insight.save(update_fields=['embedding'])
@@ -111,6 +121,7 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
         session_type = request.data.get('session_type')
         limit = request.data.get('limit', 5)
         threshold = request.data.get('threshold', 0.7)
+        user_id = request.data.get('user_id')
 
         if not query_embedding:
             return Response(
@@ -137,6 +148,10 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
             if session_type:
                 sql += ' AND session_type = %s'
                 params.append(session_type)
+
+            if user_id:
+                sql += ' AND user_id = %s'
+                params.append(user_id)
 
             sql += ' AND (1 - (embedding <=> %s::vector)) > %s'
             params.extend([query_vector, threshold])
@@ -306,3 +321,275 @@ class CounsellingSessionViewSet(viewsets.ModelViewSet):
         session.save()
 
         return Response(CounsellingSessionSerializer(session).data)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def ai_chat_proxy(request):
+    """
+    Proxy endpoint for AI chat requests to avoid CORS issues.
+    Accepts: { provider, model, messages, context, temperature, max_tokens }
+    Returns: { response, tokens, model }
+    Handles: OpenAI, OpenRouter, Anthropic, Kira AI, Google Gemini
+    """
+    try:
+        provider = request.data.get('provider', 'gemini')
+        model = request.data.get('model')
+        messages = request.data.get('messages', [])
+        temperature = request.data.get('temperature', 0.7)
+        max_tokens = request.data.get('max_tokens', 2000)
+        stream = request.data.get('stream', False)
+        
+        if not messages:
+            return Response(
+                {'error': 'messages are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Get API keys from environment
+        api_keys = {
+            'gemini': os.environ.get('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', ''),
+            'openrouter': os.environ.get('OPENROUTER_API_KEY') or getattr(settings, 'OPENROUTER_API_KEY', ''),
+            'openai': os.environ.get('OPENAI_API_KEY') or getattr(settings, 'OPENAI_API_KEY', ''),
+            'anthropic': os.environ.get('ANTHROPIC_API_KEY') or getattr(settings, 'ANTHROPIC_API_KEY', ''),
+            'groq': os.environ.get('GROQ_API_KEY') or getattr(settings, 'GROQ_API_KEY', ''),
+            'kira': os.environ.get('KIRA_API_KEY') or getattr(settings, 'KIRA_API_KEY', ''),
+        }
+        
+        api_key = api_keys.get(provider)
+        if not api_key and provider != 'gemini':
+            return Response(
+                {'error': f'No API key configured for provider: {provider}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+        
+        # Route to appropriate provider
+        if provider == 'gemini':
+            return _proxy_gemini(api_key, model or 'gemini-3-flash-preview', messages, temperature, max_tokens)
+        elif provider in ['openrouter', 'openai', 'groq']:
+            return _proxy_openai_compatible(provider, api_key, model, messages, temperature, max_tokens)
+        elif provider == 'anthropic':
+            return _proxy_anthropic(api_key, model or 'claude-3-5-sonnet-20241022', messages, temperature, max_tokens)
+        elif provider == 'kira':
+            return _proxy_kira(api_key, model or 'kira-mini-1.0', messages, temperature, max_tokens)
+        else:
+            return Response(
+                {'error': f'Unsupported provider: {provider}'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+            
+    except Exception as e:
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+
+def _proxy_gemini(api_key: str, model: str, messages: list, temperature: float, max_tokens: int):
+    """Proxy request to Google Gemini API."""
+    if not api_key:
+        return Response(
+            {'error': 'Gemini API key not configured'},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+    
+    # Convert messages to Gemini format
+    system_instruction = ''
+    contents = []
+    
+    for msg in messages:
+        if msg.get('role') == 'system':
+            system_instruction = msg.get('content', '')
+        else:
+            role = 'user' if msg.get('role') == 'user' else 'model'
+            contents.append({
+                'role': role,
+                'parts': [{'text': msg.get('content', '')}]
+            })
+    
+    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
+    
+    payload = {
+        'contents': contents,
+        'generationConfig': {
+            'temperature': temperature,
+            'maxOutputTokens': max_tokens,
+        }
+    }
+    
+    if system_instruction:
+        payload['systemInstruction'] = {'parts': [{'text': system_instruction}]}
+    
+    response = requests.post(url, json=payload, timeout=60)
+    
+    if not response.ok:
+        return Response(
+            {'error': f'Gemini API error: {response.status_code} - {response.text}'},
+            status=status.HTTP_502_BAD_GATEWAY
+        )
+    
+    data = response.json()
+    text = data.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', '')
+    
+    return Response({
+        'response': text,
+        'model': model,
+        'provider': 'gemini',
+        'tokens': data.get('usageMetadata', {}).get('totalTokenCount', 0),
+    })
+
+
+def _proxy_openai_compatible(provider: str, api_key: str, model: str, messages: list, temperature: float, max_tokens: int):
+    """Proxy request to OpenAI-compatible APIs (OpenRouter, OpenAI, Groq)."""
+    if not api_key:
+        return Response(
+            {'error': f'{provider} API key not configured'},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+    
+    base_urls = {
+        'openrouter': 'https://openrouter.ai/api/v1',
+        'openai': 'https://api.openai.com/v1',
+        'groq': 'https://api.groq.com/openai/v1',
+    }
+    
+    default_models = {
+        'openrouter': 'google/gemini-flash-1.5',
+        'openai': 'gpt-4o',
+        'groq': 'llama-3.3-70b-versatile',
+    }
+    
+    url = f'{base_urls[provider]}/chat/completions'
+    
+    headers = {
+        'Authorization': f'Bearer {api_key}',
+        'Content-Type': 'application/json',
+    }
+    
+    if provider == 'openrouter':
+        headers['HTTP-Referer'] = 'https://mindpath.app'
+        headers['X-Title'] = 'MindPath AI'
+    
+    payload = {
+        'model': model or default_models[provider],
+        'messages': messages,
+        'temperature': temperature,
+        'max_tokens': max_tokens,
+    }
+    
+    response = requests.post(url, json=payload, headers=headers, timeout=60)
+    
+    if not response.ok:
+        return Response(
+            {'error': f'{provider} API error: {response.status_code} - {response.text}'},
+            status=status.HTTP_502_BAD_GATEWAY
+        )
+    
+    data = response.json()
+    text = data.get('choices', [{}])[0].get('message', {}).get('content', '')
+    
+    return Response({
+        'response': text,
+        'model': data.get('model', model or default_models[provider]),
+        'provider': provider,
+        'tokens': data.get('usage', {}).get('total_tokens', 0),
+    })
+
+
+def _proxy_anthropic(api_key: str, model: str, messages: list, temperature: float, max_tokens: int):
+    """Proxy request to Anthropic API."""
+    if not api_key:
+        return Response(
+            {'error': 'Anthropic API key not configured'},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+    
+    # Convert messages to Anthropic format
+    system = ''
+    anthropic_messages = []
+    
+    for msg in messages:
+        if msg.get('role') == 'system':
+            system = msg.get('content', '')
+        else:
+            anthropic_messages.append({
+                'role': msg.get('role'),
+                'content': msg.get('content', '')
+            })
+    
+    url = 'https://api.anthropic.com/v1/messages'
+    
+    headers = {
+        'x-api-key': api_key,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+    }
+    
+    payload = {
+        'model': model,
+        'max_tokens': max_tokens,
+        'temperature': temperature,
+        'messages': anthropic_messages,
+    }
+    
+    if system:
+        payload['system'] = system
+    
+    response = requests.post(url, json=payload, headers=headers, timeout=60)
+    
+    if not response.ok:
+        return Response(
+            {'error': f'Anthropic API error: {response.status_code} - {response.text}'},
+            status=status.HTTP_502_BAD_GATEWAY
+        )
+    
+    data = response.json()
+    text = data.get('content', [{}])[0].get('text', '')
+    
+    return Response({
+        'response': text,
+        'model': model,
+        'provider': 'anthropic',
+        'tokens': data.get('usage', {}).get('output_tokens', 0) + data.get('usage', {}).get('input_tokens', 0),
+    })
+
+
+def _proxy_kira(api_key: str, model: str, messages: list, temperature: float, max_tokens: int):
+    """Proxy request to Kira AI API."""
+    if not api_key:
+        return Response(
+            {'error': 'Kira AI API key not configured'},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+    
+    url = 'https://kiraai.vn/api/v1/chat/completions'
+    
+    headers = {
+        'Authorization': f'Bearer {api_key}',
+        'Content-Type': 'application/json',
+    }
+    
+    payload = {
+        'model': model,
+        'messages': messages,
+        'temperature': temperature,
+        'max_tokens': max_tokens,
+    }
+    
+    response = requests.post(url, json=payload, headers=headers, timeout=60)
+    
+    if not response.ok:
+        return Response(
+            {'error': f'Kira AI error: {response.status_code} - {response.text}'},
+            status=status.HTTP_502_BAD_GATEWAY
+        )
+    
+    data = response.json()
+    text = data.get('choices', [{}])[0].get('message', {}).get('content', '')
+    
+    return Response({
+        'response': text,
+        'model': model,
+        'provider': 'kira',
+        'tokens': data.get('usage', {}).get('total_tokens', 0),
+    })

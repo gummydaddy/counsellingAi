@@ -103,13 +103,13 @@ class AuthService {
           last_name,
         }),
       });
-
+      
       if (data.access && data.refresh) {
         this.setTokens(data.access, data.refresh);
       }
 
       // Fetch current user using the NEW access token
-      const userData = await this.request<User>('/auth/users/me/', {
+      const userData = await this.request<Record<string, unknown>>('/auth/users/me/', {
         method: 'GET',
         headers: {
           'Authorization': `Bearer ${data.access}`,
@@ -146,7 +146,7 @@ class AuthService {
       }
 
       // Fetch current user using the NEW access token
-      const userData = await this.request<User>('/auth/users/me/', {
+      const userData = await this.request<Record<string, unknown>>('/auth/users/me/', {
         method: 'GET',
         headers: {
           'Authorization': `Bearer ${data.access}`,

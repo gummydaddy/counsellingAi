@@ -1,6 +1,7 @@
-
-import React from 'react';
+import React, { useState } from 'react';
 import { SessionType } from '../types';
+import GeneralChat from './GeneralChat.tsx';
+import { authService } from '../services/auth.service.ts';
 
 interface Props {
   onSelect: (type: SessionType) => void;
@@ -45,31 +46,80 @@ const sessions: Array<{ id: SessionType; title: string; desc: string; icon: Reac
 ];
 
 const SessionSelectionScreen: React.FC<Props> = ({ onSelect }) => {
+  const [showChat, setShowChat] = useState(false);
+  const [preSelectedContext, setPreSelectedContext] = useState<string | null>(null);
+  const currentUser = authService.getCurrentUser();
+
+  const handleSessionCardClick = (type: SessionType) => {
+    setPreSelectedContext(type);
+    setShowChat(true);
+  };
+
+  const handleChatClose = () => {
+    setShowChat(false);
+    setPreSelectedContext(null);
+  };
+
+  const handleStartSession = (type: SessionType) => {
+    setShowChat(false);
+    setPreSelectedContext(null);
+    onSelect(type);
+  };
+
   return (
     <div className="max-w-6xl mx-auto px-4 py-8 animate-fade-in">
       <div className="text-center mb-10">
         <h1 className="text-3xl md:text-4xl font-bold text-slate-900 mb-4">Choose Your Counseling Path</h1>
         <p className="text-lg text-slate-600 max-w-2xl mx-auto">
-          Our AI Specialists are trained in different fields. Select the type of session you need today.
+          Our AI Specialists are trained in different fields. Select the type of session you need today, or start a chat first.
         </p>
-
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {sessions.map((session) => (
-          <button
+          <div
             key={session.id}
-            onClick={() => onSelect(session.id)}
             className="flex flex-col text-left p-6 bg-white border border-slate-200 rounded-2xl shadow-sm hover:shadow-xl hover:border-indigo-300 transition-all duration-300 group h-full"
           >
             <div className={`w-14 h-14 rounded-full flex items-center justify-center mb-4 ${session.color} group-hover:scale-110 transition-transform`}>
               {session.icon}
             </div>
             <h3 className="text-xl font-bold text-slate-800 mb-2 group-hover:text-indigo-600">{session.title}</h3>
-            <p className="text-slate-500 text-sm leading-relaxed">{session.desc}</p>
-          </button>
+            <p className="text-slate-500 text-sm leading-relaxed flex-1 mb-4">{session.desc}</p>
+            <div className="flex gap-2 pt-2 border-t border-slate-100">
+              <button
+                onClick={() => onSelect(session.id)}
+                className="flex-1 px-4 py-2 bg-brand-600 text-white text-sm font-bold rounded-xl hover:bg-brand-700 transition-colors text-center"
+              >
+                Start Session
+              </button>
+              <button
+                onClick={() => handleSessionCardClick(session.id)}
+                className="px-4 py-2 bg-slate-100 text-slate-700 text-sm font-bold rounded-xl hover:bg-slate-200 transition-colors text-center flex items-center justify-center gap-1"
+                title="Chat before starting session"
+              >
+                <span className="text-lg">💬</span>
+                <span className="hidden sm:inline">Chat</span>
+              </button>
+            </div>
+          </div>
         ))}
       </div>
+
+      {/* General Chat Sidebar */}
+      {showChat && (
+        <div className="fixed inset-0 z-50 animate-fade-in" role="dialog" aria-modal="true" aria-labelledby="chat-title">
+          <div className="absolute inset-0 bg-black/30" onClick={handleChatClose} />
+          <div className="absolute right-0 top-0 bottom-0 w-full max-w-md bg-white shadow-2xl border-l border-slate-200 animate-slide-in-right flex flex-col">
+            <GeneralChat
+              sessionType={preSelectedContext as SessionType | undefined}
+              userId={currentUser?.id}
+              isSidebar={true}
+              onClose={handleChatClose}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

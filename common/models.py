@@ -291,6 +291,14 @@ class ClinicalInsight(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="clinical_insights",
+        null=True,
+        blank=True,
+    )
+
     session_type = models.CharField(max_length=20, choices=SESSION_TYPES, db_index=True)
     pattern = models.TextField()
     recommendation = models.TextField()
@@ -313,6 +321,7 @@ class ClinicalInsight(models.Model):
         indexes = [
             models.Index(fields=['session_type', '-created_at']),
             models.Index(fields=['confidence_score']),
+            models.Index(fields=['user', '-created_at']),
         ]
 
     def __str__(self):
