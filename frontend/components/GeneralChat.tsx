@@ -138,7 +138,9 @@ const GeneralChat: React.FC<Props> = ({
   }, [chatInitialized, effectiveUserId, hasSession, sessionType]);
 
   const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (messagesContainerRef.current) {
+      messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+    }
   };
 
   // Track user scroll position
