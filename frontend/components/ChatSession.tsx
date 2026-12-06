@@ -28,7 +28,10 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
   const [showContextInfo, setShowContextInfo] = useState(false);
   const currentUser = authService.getCurrentUser();
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const userScrolledUpRef = useRef(false);
+  const isFirstRender = useRef(true);
 
   const hasSession = !!sessionId;
   const hasResult = !!result;
@@ -94,8 +97,27 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
 
+  // Track user scroll position
+  const handleScroll = useCallback(() => {
+    if (!messagesContainerRef.current) return;
+    const { scrollTop, scrollHeight, clientHeight } = messagesContainerRef.current;
+    const isNearBottom = scrollHeight - scrollTop - clientHeight < 100;
+    userScrolledUpRef.current = !isNearBottom;
+  }, []);
+
+  // Only auto-scroll when new messages arrive AND user is near bottom
   useEffect(() => {
-    scrollToBottom();
+    if (isFirstRender.current) {
+      isFirstRender.current = false;
+      // Initial load - scroll to bottom once
+      scrollToBottom();
+      return;
+    }
+    
+    // Only scroll if user hasn't scrolled up to read history
+    if (!userScrolledUpRef.current) {
+      scrollToBottom();
+    }
   }, [messages]);
 
   const getInitialGreeting = () => {
@@ -262,7 +284,11 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
         )}
 
         {/* Chat Messages */}
-        <div className="h-96 overflow-y-auto pr-2 mb-4 space-y-4">
+        <div 
+          ref={messagesContainerRef}
+          onScroll={handleScroll}
+          className="h-96 overflow-y-auto pr-2 mb-4 space-y-4"
+        >
           {messages.map((msg, index) => (
             <div key={msg.id || index} className={`max-w-[85%] ${msg.role === 'user' ? 'ml-auto' : 'mr-auto'} animate-fade-in`}>
               <div className={`${msg.role === 'user' ? 'bg-brand-600 text-white' : 'bg-white border border-slate-200'} rounded-xl p-3 py-2 max-w-xs`}>
