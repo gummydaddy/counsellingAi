@@ -10,11 +10,11 @@ class ClinicalInsightSerializer(serializers.ModelSerializer):
     class Meta:
         model = ClinicalInsight
         fields = [
-            'id', 'session_type', 'pattern', 'recommendation',
+            'id', 'user', 'session_type', 'pattern', 'recommendation',
             'confidence_score', 'usage_count',
             'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'created_at', 'updated_at', 'usage_count']
+        read_only_fields = ['id', 'created_at', 'updated_at', 'usage_count', 'user']
 
 
 class ClinicalInsightCreateSerializer(serializers.ModelSerializer):

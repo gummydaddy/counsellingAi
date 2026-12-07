@@ -1,6 +1,29 @@
 
 export type SessionType = 'school' | 'medical' | 'psychological' | 'career' | 'relationship';
 
+export type ChatContext = 'general' | 'knowledge_base' | 'medical' | 'psychological' | 'career' | 'relationship' | 'school' | 'cross_session';
+
+export interface ChatContextConfig {
+  id: ChatContext;
+  label: string;
+  description: string;
+  icon: string;
+  requiresSession: boolean;
+  requiresResult: boolean;
+  sessionType?: SessionType;
+}
+
+export const CHAT_CONTEXTS: ChatContextConfig[] = [
+  { id: 'general', label: 'General Counseling', description: 'Open conversation, no session context', icon: '💬', requiresSession: false, requiresResult: false },
+  { id: 'knowledge_base', label: 'Knowledge Base', description: 'Semantic search from clinical insights + your results', icon: '🧠', requiresSession: false, requiresResult: false },
+  { id: 'medical', label: 'Medical', description: 'Diagnosis, precautions, medications', icon: '🩺', requiresSession: false, requiresResult: false, sessionType: 'medical' },
+  { id: 'psychological', label: 'Psychological', description: 'Root causes, therapeutic focus, mental patterns', icon: '🧠', requiresSession: false, requiresResult: false, sessionType: 'psychological' },
+  { id: 'career', label: 'Career', description: 'Strategic roadmap, action plans, career paths', icon: '💼', requiresSession: false, requiresResult: false, sessionType: 'career' },
+  { id: 'relationship', label: 'Relationship', description: 'Interpersonal strategy, attachment, communication', icon: '❤️', requiresSession: false, requiresResult: false, sessionType: 'relationship' },
+  { id: 'school', label: 'School', description: 'Academic roadmap, learning patterns, future planning', icon: '🎓', requiresSession: false, requiresResult: false, sessionType: 'school' },
+  { id: 'cross_session', label: 'Cross-Session Patterns', description: 'Your historical patterns across all sessions', icon: '🔄', requiresSession: false, requiresResult: false },
+];
+
 export interface Question {
   id: number;
   text: string;

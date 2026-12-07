@@ -95,8 +95,8 @@ const AdminComponent: React.FC<AdminComponentProps> = () => {
     setScrapingSettings({ ...scrapingSettings, minConfidenceThreshold: threshold });
   };
 
-  const createAdmin = () => {
-    const result = authService.createAdminUser(newAdmin.name, newAdmin.email, newAdmin.password);
+  const createAdmin = async () => {
+    const result = await authService.createAdminUser(newAdmin.name, newAdmin.email, newAdmin.password);
     if (result.success) {
       setMessage(`Admin ${newAdmin.name} created`);
       setNewAdmin({ name: '', email: '', password: '' });

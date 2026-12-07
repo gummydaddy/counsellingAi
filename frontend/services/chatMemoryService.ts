@@ -1,4 +1,4 @@
-import { AnalysisResult, Answer, SessionType } from '../types.ts';
+import { AnalysisResult, Answer, SessionType, ChatContext } from '../types.ts';
 
 export interface ChatMessage {
   id: string;
@@ -6,6 +6,8 @@ export interface ChatMessage {
   content: string;
   timestamp: number;
   tokens?: number;
+  context?: ChatContext;
+  sources?: string[];
 }
 
 export interface ChatMemory {
@@ -34,12 +36,17 @@ export interface CompressedContext {
 const MAX_TOKENS_PER_CHAT = 3000;
 const SUMMARIZE_THRESHOLD = 2000;
 const MAX_RECENT_MESSAGES = 10;
+const GENERAL_CHAT_KEY = 'mindpath_general_chat_';
 
 class ChatMemoryService {
   private readonly MEMORY_KEY = 'mindpath_chat_memory_';
 
   private getMemoryKey(userId: string, sessionId: string): string {
     return `${this.MEMORY_KEY}${userId}_${sessionId}`;
+  }
+
+  private getGeneralChatKey(userId: string): string {
+    return `${GENERAL_CHAT_KEY}${userId}`;
   }
 
   private estimateTokens(text: string): number {
@@ -127,6 +134,80 @@ class ChatMemoryService {
     this.saveMemory(memory);
     return memory;
   }
+
+  // --- General Chat Methods (for non-session-bound chats) ---
+  
+  getGeneralMemory(userId: string): ChatMemory | null {
+    const key = this.getGeneralChatKey(userId);
+    try {
+      const stored = localStorage.getItem(key);
+      if (stored) return JSON.parse(stored);
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  addGeneralMessage(userId: string, message: Omit<ChatMessage, 'id' | 'tokens'>): ChatMessage {
+    let memory = this.getGeneralMemory(userId);
+    
+    if (!memory) {
+      memory = {
+        sessionId: 'general',
+        userId,
+        sessionType: 'school',
+        messages: [],
+        summary: '',
+        keyTopics: [],
+        totalTokens: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    
+    const tokens = this.estimateTokens(message.content);
+    const newMessage: ChatMessage = {
+      ...message,
+      id: `msg-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+      tokens,
+    };
+    
+    memory.messages.push(newMessage);
+    memory.totalTokens += tokens;
+    memory.updatedAt = new Date().toISOString();
+    
+    if (memory.totalTokens > SUMMARIZE_THRESHOLD) {
+      const messagesToSummarize = memory.messages.slice(0, -MAX_RECENT_MESSAGES);
+      const recentMessages = memory.messages.slice(-MAX_RECENT_MESSAGES);
+      
+      if (messagesToSummarize.length > 0) {
+        const conversationText = messagesToSummarize.map(m => `${m.role}: ${m.content}`).join('\n');
+        memory.summary = `Previous conversation summary: ${conversationText.slice(0, 500)}...`;
+        memory.messages = recentMessages;
+        memory.totalTokens = recentMessages.reduce((sum, m) => sum + (m.tokens || this.estimateTokens(m.content)), 0) + this.estimateTokens(memory.summary);
+      }
+    }
+    
+    this.saveGeneralMemory(userId, memory);
+    return newMessage;
+  }
+
+  getGeneralHistory(userId: string): ChatMessage[] {
+    const memory = this.getGeneralMemory(userId);
+    return memory?.messages || [];
+  }
+
+  clearGeneralMemory(userId: string): void {
+    const key = this.getGeneralChatKey(userId);
+    localStorage.removeItem(key);
+  }
+
+  private saveGeneralMemory(userId: string, memory: ChatMemory): void {
+    const key = this.getGeneralChatKey(userId);
+    localStorage.setItem(key, JSON.stringify(memory));
+  }
+
+  // --- End General Chat Methods ---
 
   // Summarize old messages to reduce token usage
   private summarizeMemory(memory: ChatMemory, result: AnalysisResult): ChatMemory {

@@ -23,6 +23,17 @@ export interface ClinicalInsight {
   usageCount?: number;
   createdAt?: string;
   timestamp?: number;
+  userId?: string;
+  embedding?: number[];
+}
+
+export interface SemanticSearchResult {
+  id: string;
+  sessionType: string;
+  pattern: string;
+  recommendation: string;
+  confidenceScore: number;
+  similarity: number;
 }
 
 // --- 1. THE ADAPTER INTERFACE (The Contract) ---
@@ -32,6 +43,7 @@ interface DataProvider {
   addInsight(insight: ClinicalInsight): Promise<void>;
   getStats(): Promise<{ totalSessionsLearned: number; experienceLevel: string }>;
   getContext(sessionType: string): Promise<string>;
+  semanticSearch(embedding: number[], sessionType?: string, limit?: number, threshold?: number, userId?: string): Promise<SemanticSearchResult[]>;
 }
 
 // --- 2. DJANGO BACKEND PROVIDER (Production) ---
@@ -51,6 +63,7 @@ const DjangoBackendProvider: DataProvider = {
         usageCount: item.usage_count,
         createdAt: item.created_at,
         timestamp: item.created_at ? new Date(item.created_at).getTime() : Date.now(),
+        userId: item.user_id,
       }));
     } catch (error) {
       console.warn('Django backend unavailable, falling back to localStorage:', error);
@@ -68,6 +81,7 @@ const DjangoBackendProvider: DataProvider = {
           pattern: insight.pattern,
           recommendation: insight.recommendation,
           confidence_score: insight.confidenceScore || 0.8,
+          user_id: insight.userId,
         }),
       });
       if (!response.ok) throw new Error('Failed to add insight');
@@ -98,7 +112,31 @@ const DjangoBackendProvider: DataProvider = {
       console.warn('Django backend unavailable, falling back to localStorage:', error);
       return LocalStorageProvider.getContext?.(sessionType) || '';
     }
-  }
+  },
+
+  async semanticSearch(embedding: number[], sessionType?: string, limit = 5, threshold = 0.7, userId?: string): Promise<SemanticSearchResult[]> {
+    try {
+      const body: any = {
+        embedding,
+        limit,
+        threshold,
+      };
+      if (sessionType) body.session_type = sessionType;
+      if (userId) body.user_id = userId;
+
+      const response = await fetch(`${INSIGHTS_API_BASE}/insights/semantic-search/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error('Semantic search failed');
+      const data = await response.json();
+      return data.results || [];
+    } catch (error) {
+      console.warn('Django backend semantic search unavailable, falling back to localStorage:', error);
+      return LocalStorageProvider.semanticSearch(embedding, sessionType, limit, threshold, userId);
+    }
+  },
 };
 
 // --- 3. LOCAL STORAGE IMPLEMENTATION (Fallback/Demo) ---
@@ -139,7 +177,50 @@ const LocalStorageProvider: DataProvider = {
       
       INSTRUCTION: Use these past patterns to make your current analysis more precise.
     `;
-  }
+  },
+
+  semanticSearch: async (embedding: number[], sessionType?: string, limit = 5, threshold = 0.7, userId?: string): Promise<SemanticSearchResult[]> => {
+    const data = localStorage.getItem(STORAGE_KEY);
+    const insights: ClinicalInsight[] = data ? JSON.parse(data) : [];
+    
+    // Filter by session type and user if provided
+    let filtered = insights;
+    if (sessionType) {
+      filtered = filtered.filter(i => i.sessionType === sessionType);
+    }
+    if (userId) {
+      filtered = filtered.filter(i => i.userId === userId);
+    }
+    
+    // Simple cosine similarity for localStorage fallback
+    const cosineSimilarity = (a: number[], b: number[]): number => {
+      if (a.length !== b.length) return 0;
+      const dotProduct = a.reduce((sum, val, i) => sum + val * b[i], 0);
+      const magnitudeA = Math.sqrt(a.reduce((sum, val) => sum + val * val, 0));
+      const magnitudeB = Math.sqrt(b.reduce((sum, val) => sum + val * val, 0));
+      if (magnitudeA === 0 || magnitudeB === 0) return 0;
+      return dotProduct / (magnitudeA * magnitudeB);
+    };
+    
+    const results = filtered
+      .filter(i => i.embedding) // Only insights with embeddings
+      .map(i => ({
+        ...i,
+        similarity: cosineSimilarity(embedding, i.embedding!),
+      }))
+      .filter(i => i.similarity > threshold)
+      .sort((a, b) => b.similarity - a.similarity)
+      .slice(0, limit);
+    
+    return results.map(r => ({
+      id: r.id || '',
+      sessionType: r.sessionType,
+      pattern: r.pattern,
+      recommendation: r.recommendation,
+      confidenceScore: r.confidenceScore || 0,
+      similarity: r.similarity,
+    }));
+  },
 };
 
 // --- 4. EXPORTED SERVICE (Uses the chosen Provider) ---
@@ -156,5 +237,10 @@ export const KnowledgeBaseService = {
   // This helper combines data logic with business logic
   getLearningContext: async (sessionType: string): Promise<string> => {
     return CurrentProvider.getContext(sessionType);
-  }
+  },
+
+  // Semantic search with user filtering
+  semanticSearch: async (embedding: number[], sessionType?: string, limit = 5, threshold = 0.7, userId?: string): Promise<SemanticSearchResult[]> => {
+    return CurrentProvider.semanticSearch(embedding, sessionType, limit, threshold, userId);
+  },
 };

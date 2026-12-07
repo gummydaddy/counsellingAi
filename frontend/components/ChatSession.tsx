@@ -1,9 +1,15 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { AnalysisResult, SessionType, Answer } from '../types.ts';
-import { aiService } from '../services/geminiService.ts';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { AnalysisResult, SessionType, Answer, ChatContext } from '../types.ts';
+import { sendUnifiedChat, getDefaultContext, getContextConfig, CHAT_CONTEXTS } from '../services/unifiedChatService.ts';
 import { chatMemoryService, ChatMessage } from '../services/chatMemoryService.ts';
 import { sessionService } from '../services/session.service.ts';
 import { authService } from '../services/auth.service.ts';
+import ChatContextSelector from './ChatContextSelector.tsx';
+
+interface ExtendedChatMessage extends ChatMessage {
+  context?: ChatContext;
+  sources?: string[];
+}
 
 interface Props {
   result: AnalysisResult;
@@ -13,12 +19,22 @@ interface Props {
 }
 
 const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId }) => {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<ExtendedChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [chatInitialized, setChatInitialized] = useState(false);
   const [memoryStats, setMemoryStats] = useState({ messageCount: 0, tokenCount: 0, hasSummary: false });
+  const [selectedContext, setSelectedContext] = useState<ChatContext>('general');
+  const [showContextInfo, setShowContextInfo] = useState(false);
   const currentUser = authService.getCurrentUser();
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const userScrolledUpRef = useRef(false);
+  const isFirstRender = useRef(true);
+
+  const hasSession = !!sessionId;
+  const hasResult = !!result;
 
   useEffect(() => {
     if (sessionId && currentUser) {
@@ -26,6 +42,13 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
       loadMemoryStats();
     }
   }, [sessionId, currentUser, result, answers, sessionType]);
+
+  useEffect(() => {
+    if (!chatInitialized && currentUser && sessionId) {
+      const defaultCtx = getDefaultContext(hasSession, sessionType);
+      setSelectedContext(defaultCtx);
+    }
+  }, [chatInitialized, currentUser, sessionId, hasSession, sessionType]);
 
   const loadMemoryStats = () => {
     if (sessionId && currentUser) {
@@ -37,7 +60,6 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
   const initializeChat = () => {
     if (!sessionId || !currentUser) return;
 
-    // Get or create chat memory
     const memory = chatMemoryService.getOrCreateMemory(
       currentUser.id, 
       sessionId, 
@@ -45,20 +67,20 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
       result
     );
 
-    // Load existing messages
     const history = chatMemoryService.getChatHistory(currentUser.id, sessionId);
     
     if (history.length > 0) {
-      setMessages(history);
+      setMessages(history as ExtendedChatMessage[]);
     } else {
-      // First time - add greeting
       const greeting = getInitialGreeting();
-      const greetingMsg: ChatMessage = {
+      const greetingMsg: ExtendedChatMessage = {
         id: `msg-${Date.now()}-init`,
         role: 'assistant',
         content: greeting,
         timestamp: Date.now(),
         tokens: Math.ceil(greeting.length / 4),
+        context: 'general',
+        sources: [],
       };
       setMessages([greetingMsg]);
       chatMemoryService.addMessage(currentUser.id, sessionId, {
@@ -70,6 +92,35 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
     setChatInitialized(true);
     loadMemoryStats();
   };
+
+  const scrollToBottom = () => {
+    if (messagesContainerRef.current) {
+      messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+    }
+  };
+
+  // Track user scroll position
+  const handleScroll = useCallback(() => {
+    if (!messagesContainerRef.current) return;
+    const { scrollTop, scrollHeight, clientHeight } = messagesContainerRef.current;
+    const isNearBottom = scrollHeight - scrollTop - clientHeight < 100;
+    userScrolledUpRef.current = !isNearBottom;
+  }, []);
+
+  // Only auto-scroll when new messages arrive AND user is near bottom
+  useEffect(() => {
+    if (isFirstRender.current) {
+      isFirstRender.current = false;
+      // Initial load - scroll to bottom once
+      scrollToBottom();
+      return;
+    }
+    
+    // Only scroll if user hasn't scrolled up to read history
+    if (!userScrolledUpRef.current) {
+      scrollToBottom();
+    }
+  }, [messages]);
 
   const getInitialGreeting = () => {
     const archetype = result.archetype || 'Explorer';
@@ -83,7 +134,7 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
     
     const typeLabel = sessionTypeLabels[sessionType] || 'personal growth';
     
-    return `Hello! I'm your counseling companion. I've reviewed your ${typeLabel} session results and see you're identified as a ${archetype}. How can I help you better understand your results or explore any questions you have about your ${typeLabel} journey?`;
+    return `Hello! I'm your counseling companion. I've reviewed your ${typeLabel} session results and see you're identified as a ${archetype}. How can I help you better understand your results or explore any questions you have about your ${typeLabel} journey? You can also switch contexts using the dropdown below.`;
   };
 
   const handleSend = useCallback(async () => {
@@ -92,18 +143,19 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
     const userMessage = input;
     setInput('');
     setIsLoading(true);
+    textareaRef.current?.focus();
 
-    // Add user message to local state immediately
-    const userMsg: ChatMessage = {
+    const userMsg: ExtendedChatMessage = {
       id: `msg-${Date.now()}-user`,
       role: 'user',
       content: userMessage,
       timestamp: Date.now(),
       tokens: Math.ceil(userMessage.length / 4),
+      context: selectedContext,
+      sources: [],
     };
     setMessages(prev => [...prev, userMsg]);
 
-    // Save to memory
     chatMemoryService.addMessage(currentUser.id, sessionId, {
       role: 'user',
       content: userMessage,
@@ -111,23 +163,30 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
     });
 
     try {
-      // Get AI response using optimized prompt
-      const aiResponse = await getChatResponse(userMessage);
-      
-      // Add assistant response to local state
-      const assistantMsg: ChatMessage = {
+      const response = await sendUnifiedChat({
+        userId: currentUser.id,
+        sessionId,
+        context: selectedContext,
+        message: userMessage,
+        result,
+        answers,
+        sessionType,
+      });
+
+      const assistantMsg: ExtendedChatMessage = {
         id: `msg-${Date.now()}-assistant`,
         role: 'assistant',
-        content: aiResponse,
+        content: response.response,
         timestamp: Date.now(),
-        tokens: Math.ceil(aiResponse.length / 4),
+        tokens: Math.ceil(response.response.length / 4),
+        context: response.contextUsed,
+        sources: response.sources,
       };
       setMessages(prev => [...prev, assistantMsg]);
 
-      // Save to memory
       chatMemoryService.addMessage(currentUser.id, sessionId, {
         role: 'assistant',
-        content: aiResponse,
+        content: response.response,
         timestamp: Date.now(),
       });
 
@@ -135,11 +194,14 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
     } catch (error) {
       console.error('Chat error:', error);
       const errorMsg = "I apologize, but I'm having trouble processing your question right now. Please try again in a moment.";
-      const errorMsgObj: ChatMessage = {
+      const errorMsgObj: ExtendedChatMessage = {
         id: `msg-${Date.now()}-error`,
         role: 'assistant',
         content: errorMsg,
         timestamp: Date.now(),
+        tokens: Math.ceil(errorMsg.length / 4),
+        context: selectedContext,
+        sources: [],
       };
       setMessages(prev => [...prev, errorMsgObj]);
       chatMemoryService.addMessage(currentUser.id, sessionId, {
@@ -150,61 +212,7 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
     } finally {
       setIsLoading(false);
     }
-  }, [input, isLoading, sessionId, currentUser, result, sessionType, answers]);
-
-  const getChatResponse = useCallback(async (userMessage: string): Promise<string> => {
-    if (!sessionId || !currentUser) return "Session not found.";
-
-    // Build optimized prompt using chat memory
-    const prompt = chatMemoryService.buildOptimizedPrompt(
-      currentUser.id, 
-      sessionId, 
-      userMessage, 
-      result
-    );
-
-    const chatSchema = {
-      type: "OBJECT",
-      properties: {
-        response: { type: "STRING" },
-        suggestions: { 
-          type: "ARRAY", 
-          items: { type: "STRING" } 
-        }
-      },
-      required: ["response"]
-    };
-
-    const systemInstruction = `You are a compassionate counseling AI assistant with memory of past conversations. You have access to a user's counseling session results and conversation history. Provide helpful, empathetic, and insightful responses. Reference past discussions when relevant. Keep responses warm, supportive, and actionable.`;
-
-    try {
-      const res = await aiService.generateContent<any>(prompt, chatSchema, systemInstruction);
-      return res.response || "I'm here to help you explore your thoughts further. Could you tell me more about what you'd like to understand?";
-    } catch (error) {
-      return getFallbackResponse(userMessage);
-    }
-  }, [sessionId, currentUser, result]);
-
-  const getFallbackResponse = (userMessage: string): string => {
-    const lowerMessage = userMessage.toLowerCase();
-    
-    if (lowerMessage.includes('archetype') || lowerMessage.includes('result')) {
-      return `Based on your session results, you're identified as a ${result.archetype}. This suggests ${result.archetypeDescription.toLowerCase()}. Would you like me to elaborate on any particular aspect of this profile?`;
-    }
-    
-    if (lowerMessage.includes('trait') || lowerMessage.includes('strength') || lowerMessage.includes('weakness')) {
-      const strongestTrait = Object.entries(result.traits).reduce((a, b) => 
-        a[1] > b[1] ? a : b
-      );
-      return `Your strongest trait appears to be ${strongestTrait[0]} (${strongestTrait[1]}/100), while you might want to pay attention to areas where you scored lower. Would you like suggestions for developing specific traits?`;
-    }
-    
-    if (lowerMessage.includes('advice') || lowerMessage.includes('help') || lowerMessage.includes('what should')) {
-      return result.counselingAdvice || "I encourage you to reflect on what matters most to you right now. Sometimes small, consistent steps lead to the most meaningful changes.";
-    }
-    
-    return `That's an interesting question. Based on our session, I notice you're exploring themes around ${result.archetype.toLowerCase()} qualities. Could you tell me more about what specific aspect you'd like to explore further?`;
-  };
+  }, [input, isLoading, sessionId, currentUser, result, sessionType, answers, selectedContext]);
 
   const handleNewChat = () => {
     if (sessionId && currentUser) {
@@ -212,6 +220,14 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
       initializeChat();
     }
   };
+
+  const handleContextChange = (context: ChatContext) => {
+    setSelectedContext(context);
+    setShowContextInfo(true);
+    setTimeout(() => setShowContextInfo(false), 3000);
+  };
+
+  const selectedConfig = getContextConfig(selectedContext);
 
   if (!chatInitialized) {
     return <div className="text-center py-8">Initializing chat...</div>;
@@ -224,7 +240,7 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
         <div className="flex items-center justify-between border-b pb-4">
           <div className="flex items-center space-x-3">
             <div className="w-8 h-8 bg-brand-600 rounded-full flex items-center justify-center text-white text-sm font-bold">
-              💬
+              {selectedConfig?.icon || '💬'}
             </div>
             <div>
               <h3 className="text-lg font-semibold text-slate-900">Counseling Companion Chat</h3>
@@ -237,6 +253,13 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
                 Memory Optimized
               </span>
             )}
+            <ChatContextSelector
+              selectedContext={selectedContext}
+              onContextChange={handleContextChange}
+              hasSession={hasSession}
+              hasResult={hasResult}
+              sessionType={sessionType}
+            />
             <button 
               onClick={handleNewChat}
               className="text-sm text-brand-600 hover:text-brand-700"
@@ -246,12 +269,53 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
           </div>
         </div>
 
+        {/* Context Info Bar */}
+        {selectedConfig && showContextInfo && (
+          <div className="px-4 py-2 bg-brand-50 border border-brand-100 rounded-xl flex items-center gap-2 text-sm animate-slide-down">
+            <span className="text-lg">{selectedConfig.icon}</span>
+            <span className="font-medium text-brand-800">{selectedConfig.label}</span>
+            <span className="text-brand-600">•</span>
+            <span className="text-brand-700">{selectedConfig.description}</span>
+            <button
+              onClick={() => setShowContextInfo(false)}
+              className="ml-auto text-brand-500 hover:text-brand-700 text-xs"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {/* Chat Messages */}
-        <div className="h-96 overflow-y-auto pr-2 mb-4 space-y-4">
+        <div 
+          ref={messagesContainerRef}
+          onScroll={handleScroll}
+          className="h-96 overflow-y-auto pr-2 mb-4 space-y-4"
+        >
           {messages.map((msg, index) => (
-            <div key={msg.id || index} className={`max-w-[85%] ${msg.role === 'user' ? 'ml-auto' : 'mr-auto'} `}>
-              <div className={`${msg.role === 'user' ? 'bg-brand-600 text-white' : 'bg-white border border-slate-200'} rounded-xl p-3 py-2 max-w-xs `}>
-                <p className="text-sm leading-relaxed whitespace-pre-wrap">{msg.content}</p>
+            <div key={msg.id || index} className={`max-w-[85%] ${msg.role === 'user' ? 'ml-auto' : 'mr-auto'} animate-fade-in`}>
+              <div className={`${msg.role === 'user' ? 'bg-brand-600 text-white' : 'bg-white border border-slate-200'} rounded-xl p-3 py-2 max-w-xs`}>
+                <div className="flex items-start gap-2">
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm leading-relaxed whitespace-pre-wrap">{msg.content}</p>
+                    
+                    {(msg.sources && msg.sources.length > 0) && (
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {msg.sources.map((source, i) => (
+                          <span key={i} className="px-1.5 py-0.5 text-[10px] font-medium bg-slate-100 text-slate-600 rounded">
+                            {source}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    
+                    {msg.context && msg.context !== 'general' && (
+                      <div className="mt-1 flex items-center gap-1">
+                        <span className="text-lg" role="img" aria-hidden="true">{getContextConfig(msg.context)?.icon}</span>
+                        <span className="text-xs text-slate-400 capitalize">{msg.context.replace('_', ' ')}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
                 <span className="block text-xs text-slate-400 mt-1">{new Date(msg.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</span>
               </div>
             </div>
@@ -262,11 +326,13 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
               <span className="ml-2 text-sm text-slate-500">Thinking...</span>
             </div>
           )}
+          <div ref={messagesEndRef} />
         </div>
 
         {/* Chat Input */}
         <div className="flex space-x-3">
           <textarea
+            ref={textareaRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -278,6 +344,7 @@ const ChatSession: React.FC<Props> = ({ result, answers, sessionType, sessionId 
             placeholder="Ask about your results, traits, or next steps..."
             className="flex-1 min-h-[44px] rounded-xl border border-slate-200 px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-brand-600 resize-none"
             rows={1}
+            disabled={isLoading}
           />
           <button
             onClick={handleSend}

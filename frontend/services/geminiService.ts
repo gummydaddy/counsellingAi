@@ -1,7 +1,7 @@
-
 import { Answer, AnalysisResult, Question, MCQAnswer, SessionType } from "../types.ts";
 import { KnowledgeBaseService } from "./knowledgeBaseService.ts";
 import { crossSessionAnalysis } from "./crossSessionAnalysis.ts";
+import { authService } from "./auth.service.ts";
 
 // --- Types & Interfaces ---
 
@@ -10,6 +10,28 @@ export type AIProvider = 'gemini' | 'openrouter' | 'openai' | 'anthropic' | 'gro
 interface AIConfig {
   apiKey: string;
   provider: AIProvider;
+}
+
+// Proxy types
+export interface ProxyChatRequest {
+  provider: AIProvider;
+  model?: string;
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+  temperature?: number;
+  max_tokens?: number;
+  stream?: boolean;
+}
+
+export interface ProxyChatResponse {
+  response: string;
+  model: string;
+  provider: string;
+  tokens: number;
+}
+
+export interface StreamChunk {
+  content: string;
+  done: boolean;
 }
 
 // --- Constants ---
@@ -245,7 +267,100 @@ class AIService {
     }
   }
 
-  // Summarize QA history to fit within token budget
+  // --- Proxy-based chat methods (for CORS-free streaming) ---
+
+  private getApiBaseUrl(): string {
+    return (import.meta as any).env?.VITE_API_BASE_URL || 'http://localhost:8000/api';
+  }
+
+  private async getAuthHeaders(): Promise<Record<string, string>> {
+    const token = authService.getAccessToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
+  async chatViaProxy(request: ProxyChatRequest): Promise<ProxyChatResponse> {
+    const url = `${this.getApiBaseUrl()}/common/ai/chat/`;
+    const headers = await this.getAuthHeaders();
+    
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(request),
+    });
+
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      throw new Error(err.error || `Proxy error: ${response.statusText}`);
+    }
+
+    return response.json();
+  }
+
+  async *streamChatViaProxy(request: ProxyChatRequest): AsyncGenerator<StreamChunk> {
+    const url = `${this.getApiBaseUrl()}/common/ai/chat/`;
+    const headers = await this.getAuthHeaders();
+    
+    const streamRequest = { ...request, stream: true };
+    
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(streamRequest),
+    });
+
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      throw new Error(err.error || `Proxy stream error: ${response.statusText}`);
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      throw new Error('No response body reader available');
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const data = line.slice(6).trim();
+            if (data === '[DONE]') {
+              yield { content: '', done: true };
+              return;
+            }
+            try {
+              const parsed = JSON.parse(data);
+              if (parsed.content) {
+                yield { content: parsed.content, done: false };
+              }
+            } catch {
+              // Ignore parse errors for partial chunks
+            }
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  // --- Original direct API methods (kept for backward compatibility) ---
+
   // Summarize QA history to fit within token budget
   public summarizeQA(answers: Answer[]): string {
     const full = answers.map(a => `Q: ${a.questionText}\nA: ${a.userResponse}`).join("\n\n");
