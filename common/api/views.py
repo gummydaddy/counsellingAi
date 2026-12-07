@@ -116,7 +116,7 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='semantic-search')
     def semantic_search(self, request):
-        """Semantic search using pgvector (requires pgvector extension)."""
+        """Semantic search using pgvector with fallback for SQLite."""
         query_embedding = request.data.get('embedding')
         session_type = request.data.get('session_type')
         limit = request.data.get('limit', 5)
