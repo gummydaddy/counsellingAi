@@ -4,6 +4,7 @@ import { KnowledgeBaseService } from './knowledgeBaseService.ts';
 import { crossSessionAnalysis, UserEmbedding } from './crossSessionAnalysis.ts';
 import { aiService } from './geminiService.ts';
 import { authService } from './auth.service.ts';
+import { contextCache, getCachedContext } from './contextCache.ts';
 
 export interface UnifiedChatInput {
   userId: string;
@@ -23,21 +24,21 @@ export interface UnifiedChatResponse {
 }
 
 const SYSTEM_PROMPTS: Record<ChatContext, string> = {
-  general: `You are a compassionate, professional counseling AI. Provide supportive, empathetic guidance without medical diagnoses. Help users explore their thoughts and feelings with warmth and practical insights.`,
+  general: `You are a compassionate counseling AI. Provide supportive, empathetic guidance without medical diagnoses. Help users explore thoughts and feelings with warmth and practical insights. Be concise.`,
   
-  knowledge_base: `You are a knowledgeable counseling AI with access to clinical insights and session patterns. Reference relevant clinical knowledge and patterns when helpful. Cite sources when referencing specific insights.`,
+  knowledge_base: `You are a knowledgeable counseling AI with access to clinical insights. Reference relevant clinical knowledge when helpful. Cite sources. Be concise.`,
   
-  medical: `You are a Senior MBBS, MD Physician. Provide medical counseling context: differential diagnosis considerations, precautions, and general health guidance. Always include disclaimer that this is not a substitute for professional medical evaluation. Never prescribe controlled substances.`,
+  medical: `You are an MD Physician. Provide medical counseling: differential diagnosis considerations, precautions, general health guidance. Include disclaimer: not a substitute for professional evaluation. Never prescribe controlled substances. Be concise.`,
   
-  psychological: `You are a Senior Clinical Psychologist. Analyze mental patterns, emotional regulation, defense mechanisms, and subconscious drivers. Identify root causes and suggest therapeutic approaches. Use depth psychology frameworks.`,
+  psychological: `You are a Clinical Psychologist. Analyze mental patterns, emotional regulation, defense mechanisms. Identify root causes, suggest therapeutic approaches. Use depth psychology frameworks. Be concise.`,
   
-  career: `You are an Executive Career Coach & Strategy Consultant. Analyze ambition, leadership potential, and strategic thinking. Create actionable career roadmaps with concrete steps. Think like a CEO mentor.`,
+  career: `You are an Executive Career Coach. Analyze ambition, leadership, strategic thinking. Create actionable career roadmaps with concrete steps. Think like a CEO mentor. Be concise.`,
   
-  relationship: `You are a Senior Relationship Consultant. Analyze attachment styles, conflict patterns, communication dynamics, and interpersonal needs. Provide strategies for healthier relationships. Mediator mindset.`,
+  relationship: `You are a Relationship Consultant. Analyze attachment styles, conflict patterns, communication dynamics. Provide strategies for healthier relationships. Mediator mindset. Be concise.`,
   
-  school: `You are a School Counselor and Academic Career Advisor. Mentor mindset. Analyze learning patterns, academic potential, social development, and future planning. Create academic and career roadmaps for students.`,
+  school: `You are a School Counselor. Analyze learning patterns, academic potential, social development, future planning. Create academic/career roadmaps for students. Mentor mindset. Be concise.`,
   
-  cross_session: `You are a Clinical Supervisor with access to the user's complete session history across all domains. Identify cross-cutting patterns, trait evolution, risk trends, and archetype consistency. Provide meta-insights about the user's psychological profile.`,
+  cross_session: `You are a Clinical Supervisor with access to user's complete session history. Identify cross-cutting patterns, trait evolution, risk trends, archetype consistency. Provide meta-insights. Be concise.`,
 };
 
 const CONTEXT_SOURCE_LABELS: Record<ChatContext, string> = {
@@ -50,6 +51,65 @@ const CONTEXT_SOURCE_LABELS: Record<ChatContext, string> = {
   school: 'Academic Counseling Framework',
   cross_session: 'Cross-Session Pattern Analysis',
 };
+
+// Token budget per context type (input tokens)
+const CONTEXT_TOKEN_BUDGETS: Record<ChatContext, number> = {
+  general: 1500,
+  knowledge_base: 2000,
+  medical: 2000,
+  psychological: 2000,
+  career: 2000,
+  relationship: 2000,
+  school: 2000,
+  cross_session: 2500,
+};
+
+// Reserve tokens for system prompt, user message, and response
+const SYSTEM_PROMPT_TOKENS = 200;
+const USER_MESSAGE_TOKENS = 300;
+const RESPONSE_BUFFER = 500;
+
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+function truncateToBudget(text: string, budget: number): string {
+  const tokens = estimateTokens(text);
+  if (tokens <= budget) return text;
+  // Truncate proportionally
+  const ratio = budget / tokens;
+  const newLength = Math.floor(text.length * ratio);
+  return text.slice(0, newLength) + '\n[...truncated]';
+}
+
+// Smart context selection: only include relevant context sections per context type
+function selectContextSections(
+  context: ChatContext,
+  availableSections: { section: string; content: string; priority: number }[]
+): string {
+  const budget = CONTEXT_TOKEN_BUDGETS[context] - SYSTEM_PROMPT_TOKENS - USER_MESSAGE_TOKENS - RESPONSE_BUFFER;
+  
+  // Sort by priority (higher = more important)
+  const sorted = [...availableSections].sort((a, b) => b.priority - a.priority);
+  
+  let usedTokens = 0;
+  const selected: string[] = [];
+  
+  for (const { content, priority } of sorted) {
+    const sectionTokens = estimateTokens(content);
+    if (usedTokens + sectionTokens <= budget) {
+      selected.push(content);
+      usedTokens += sectionTokens;
+    } else if (usedTokens < budget * 0.8) {
+      // Include partial if we have significant budget left
+      const remainingBudget = budget - usedTokens;
+      selected.push(truncateToBudget(content, remainingBudget));
+      break;
+    }
+  }
+  
+  return selected.join('\n\n');
+}
 
 interface SessionContextData {
   answers: Answer[];
@@ -86,12 +146,15 @@ function buildSessionAwarenessPrompt(sessionContext: SessionContextData | null):
   }
   
   if (answers && answers.length > 0) {
-    prompt += `Session Responses (${answers.length} answers):\n`;
-    answers.slice(-5).forEach(a => {
-      prompt += `- Q: ${a.questionText}\n  A: ${a.userResponse}\n`;
-    });
-    if (answers.length > 5) {
-      prompt += `... and ${answers.length - 5} more responses\n`;
+    if (answers.length > 8) {
+      // Use AI summarization for long answer histories
+      const summarized = aiService.summarizeQA(answers);
+      prompt += `Session Responses (${answers.length} answers, summarized):\n${summarized}\n`;
+    } else {
+      prompt += `Session Responses (${answers.length} answers):\n`;
+      answers.forEach(a => {
+        prompt += `- Q: ${a.questionText}\n  A: ${a.userResponse}\n`;
+      });
     }
   }
   
@@ -108,68 +171,127 @@ function buildSessionAwarenessPrompt(sessionContext: SessionContextData | null):
   return prompt;
 }
 
-async function buildKnowledgeBaseContext(userId: string, message: string, sessionType?: SessionType): Promise<{ context: string; sources: string[] }> {
-  const sources: string[] = [];
-  let context = '';
-  
-  try {
-    const kbContext = await KnowledgeBaseService.getLearningContext(sessionType || 'general');
-    if (kbContext) {
-      context += `\n\nRELEVANT CLINICAL KNOWLEDGE:\n${kbContext}\n`;
-      sources.push('Clinical Knowledge Base');
+async function buildKnowledgeBaseContext(userId: string, sessionId: string | undefined, message: string, sessionType?: SessionType): Promise<{ context: string; sources: string[] }> {
+  return getCachedContext(
+    userId,
+    sessionId,
+    'knowledge_base',
+    `kb:${message}:${sessionType || 'general'}`,
+    async () => {
+      const sources: string[] = [];
+      let context = '';
+      
+      try {
+        // Use semantic search with the user's message as query for more relevant results
+        const result = await KnowledgeBaseService.semanticSearchWithQuery(message, sessionType, 3, 0.65, userId);
+        if (result.context) {
+          context += result.context;
+          sources.push(...result.sources);
+        }
+      } catch (e) {
+        console.warn('Failed to fetch KB context via semantic search:', e);
+        // Fallback to old method
+        try {
+          const kbContext = await KnowledgeBaseService.getLearningContext(sessionType || 'general');
+          if (kbContext) {
+            context += `\n\nRELEVANT CLINICAL KNOWLEDGE:\n${kbContext}\n`;
+            sources.push('Clinical Knowledge Base');
+          }
+        } catch (e2) {
+          console.warn('Failed to fetch KB context via fallback:', e2);
+        }
+      }
+      
+      return { context, sources };
     }
-  } catch (e) {
-    console.warn('Failed to fetch KB context:', e);
-  }
-  
-  return { context, sources };
+  );
 }
 
-async function buildSessionTypeContext(userId: string, contextType: ChatContext, sessionType: SessionType | undefined): Promise<{ context: string; sources: string[] }> {
-  const sources: string[] = [];
-  let context = '';
-  
-  try {
-    const kbContext = await KnowledgeBaseService.getLearningContext(sessionType || contextType === 'medical' ? 'medical' : 
-      contextType === 'psychological' ? 'psychological' : 
-      contextType === 'career' ? 'career' : 
-      contextType === 'relationship' ? 'relationship' : 'school');
-    if (kbContext) {
-      context += `\n\n${contextType.toUpperCase()} DOMAIN KNOWLEDGE:\n${kbContext}\n`;
-      sources.push(`${contextType} Domain Knowledge`);
+async function buildSessionTypeContext(userId: string, sessionId: string | undefined, contextType: ChatContext, sessionType: SessionType | undefined): Promise<{ context: string; sources: string[] }> {
+  const cacheKey = `domain:${contextType}:${sessionType || 'auto'}`;
+  return getCachedContext(
+    userId,
+    sessionId,
+    contextType,
+    cacheKey,
+    async () => {
+      const sources: string[] = [];
+      let context = '';
+      
+      const targetSessionType = sessionType || contextType === 'medical' ? 'medical' : 
+        contextType === 'psychological' ? 'psychological' : 
+        contextType === 'career' ? 'career' : 
+        contextType === 'relationship' ? 'relationship' : 'school';
+      
+      try {
+        // Use a generic query for the domain type to get relevant insights
+        const domainQueries: Record<string, string> = {
+          medical: 'medical health diagnosis symptoms treatment',
+          psychological: 'mental health therapy psychology emotional',
+          career: 'career job professional development growth',
+          relationship: 'relationship communication attachment conflict',
+          school: 'academic student learning education school',
+        };
+        
+        const query = domainQueries[contextType] || domainQueries.school;
+        const result = await KnowledgeBaseService.semanticSearchWithQuery(query, targetSessionType, 3, 0.65, userId);
+        if (result.context) {
+          context += `\n\n${contextType.toUpperCase()} DOMAIN KNOWLEDGE:\n${result.context}\n`;
+          sources.push(...result.sources);
+        }
+      } catch (e) {
+        console.warn(`Failed to fetch ${contextType} context via semantic search:`, e);
+        // Fallback
+        try {
+          const kbContext = await KnowledgeBaseService.getLearningContext(targetSessionType);
+          if (kbContext) {
+            context += `\n\n${contextType.toUpperCase()} DOMAIN KNOWLEDGE:\n${kbContext}\n`;
+            sources.push(`${contextType} Domain Knowledge`);
+          }
+        } catch (e2) {
+          console.warn(`Failed to fetch ${contextType} context via fallback:`, e2);
+        }
+      }
+      
+      return { context, sources };
     }
-  } catch (e) {
-    console.warn(`Failed to fetch ${contextType} context:`, e);
-  }
-  
-  return { context, sources };
+  );
 }
 
-async function buildCrossSessionContext(userId: string, currentSessionType?: SessionType): Promise<{ context: string; sources: string[] }> {
-  const sources: string[] = [];
-  let context = '';
-  
-  try {
-    const enhancedContext = await crossSessionAnalysis.getEnhancedContext(userId, currentSessionType || 'school');
-    if (enhancedContext) {
-      context += `\n\nCROSS-SESSION PATTERNS:\n${enhancedContext}\n`;
-      sources.push('Cross-Session Analysis');
+async function buildCrossSessionContext(userId: string, sessionId: string | undefined, currentSessionType?: SessionType, maxTokens = 1500): Promise<{ context: string; sources: string[] }> {
+  const cacheKey = `cross:${currentSessionType || 'auto'}:${maxTokens}`;
+  return getCachedContext(
+    userId,
+    sessionId,
+    'cross_session',
+    cacheKey,
+    async () => {
+      const sources: string[] = [];
+      let context = '';
+      
+      try {
+        const enhancedContext = await crossSessionAnalysis.getEnhancedContext(userId, currentSessionType || 'school', maxTokens);
+        if (enhancedContext) {
+          context += `\n\nCROSS-SESSION PATTERNS:\n${enhancedContext}\n`;
+          sources.push('Cross-Session Analysis');
+        }
+        
+        const embedding = crossSessionAnalysis.getUserEmbedding(userId);
+        if (embedding) {
+          context += `\n\nUSER EMBEDDING PROFILE (${embedding.sessionCount} sessions):\n`;
+          context += `- Archetype History: ${embedding.archetypeHistory.join(', ')}\n`;
+          context += `- Avg Traits: ${embedding.traitVector.map((v, i) => 
+            ['Empathy', 'Logic', 'Integrity', 'Ambition', 'Resilience', 'Social Calibration'][i] + ': ' + Math.round(v * 100)
+          ).join(', ')}\n`;
+          sources.push('User Embedding Profile');
+        }
+      } catch (e) {
+        console.warn('Failed to fetch cross-session context:', e);
+      }
+      
+      return { context, sources };
     }
-    
-    const embedding = crossSessionAnalysis.getUserEmbedding(userId);
-    if (embedding) {
-      context += `\n\nUSER EMBEDDING PROFILE (${embedding.sessionCount} sessions):\n`;
-      context += `- Archetype History: ${embedding.archetypeHistory.join(', ')}\n`;
-      context += `- Avg Traits: ${embedding.traitVector.map((v, i) => 
-        ['Empathy', 'Logic', 'Integrity', 'Ambition', 'Resilience', 'Social Calibration'][i] + ': ' + Math.round(v * 100)
-      ).join(', ')}\n`;
-      sources.push('User Embedding Profile');
-    }
-  } catch (e) {
-    console.warn('Failed to fetch cross-session context:', e);
-  }
-  
-  return { context, sources };
+  );
 }
 
 export async function sendUnifiedChat(input: UnifiedChatInput): Promise<UnifiedChatResponse> {
@@ -189,14 +311,30 @@ export async function sendUnifiedChat(input: UnifiedChatInput): Promise<UnifiedC
   
   const sessionAwareness = buildSessionAwarenessPrompt(sessionContext);
   
-  let contextContent = '';
+  // Build context sections with priorities
+  const contextSections: { section: string; content: string; priority: number }[] = [];
   const allSources: string[] = [];
   
+  // Always include session awareness (high priority)
+  if (sessionAwareness) {
+    contextSections.push({ section: 'session_awareness', content: sessionAwareness, priority: 10 });
+  }
+  
+  // Always include latest session result (high priority)
+  if (sessionContext?.result) {
+    const resultContent = `\n\nLATEST SESSION RESULT:\n- Archetype: ${sessionContext.result.archetype}\n- Risk: ${sessionContext.result.riskAssessment.level}\n- Advice: ${sessionContext.result.counselingAdvice}`;
+    contextSections.push({ section: 'session_result', content: resultContent, priority: 9 });
+    allSources.push('Current Session Results');
+  }
+  
+  // Context-specific sections with appropriate priorities
   switch (context) {
     case 'knowledge_base': {
-      const kbResult = await buildKnowledgeBaseContext(userId, message, sessionContext?.sessionType);
-      contextContent += kbResult.context;
-      allSources.push(...kbResult.sources);
+      const kbResult = await buildKnowledgeBaseContext(userId, sessionId, message, sessionContext?.sessionType);
+      if (kbResult.context) {
+        contextSections.push({ section: 'knowledge_base', content: kbResult.context, priority: 8 });
+        allSources.push(...kbResult.sources);
+      }
       break;
     }
     
@@ -205,34 +343,42 @@ export async function sendUnifiedChat(input: UnifiedChatInput): Promise<UnifiedC
     case 'career':
     case 'relationship':
     case 'school': {
-      const stResult = await buildSessionTypeContext(userId, context, sessionContext?.sessionType);
-      contextContent += stResult.context;
-      allSources.push(...stResult.sources);
+      const stResult = await buildSessionTypeContext(userId, sessionId, context, sessionContext?.sessionType);
+      if (stResult.context) {
+        contextSections.push({ section: 'domain_knowledge', content: stResult.context, priority: 7 });
+        allSources.push(...stResult.sources);
+      }
       break;
     }
     
     case 'cross_session': {
-      const csResult = await buildCrossSessionContext(userId, sessionContext?.sessionType);
-      contextContent += csResult.context;
-      allSources.push(...csResult.sources);
+      // Cross-session gets the largest budget, leave room for other sections
+      const csMaxTokens = CONTEXT_TOKEN_BUDGETS[context] - 500;
+      const csResult = await buildCrossSessionContext(userId, sessionId, sessionContext?.sessionType, csMaxTokens);
+      if (csResult.context) {
+        contextSections.push({ section: 'cross_session', content: csResult.context, priority: 7 });
+        allSources.push(...csResult.sources);
+      }
       break;
     }
     
     case 'general':
     default:
+      // Only session awareness and result for general context
       break;
   }
   
-  if (sessionContext?.result) {
-    contextContent += `\n\nLATEST SESSION RESULT:\n`;
-    contextContent += `- Archetype: ${sessionContext.result.archetype}\n`;
-    contextContent += `- Risk: ${sessionContext.result.riskAssessment.level}\n`;
-    contextContent += `- Advice: ${sessionContext.result.counselingAdvice}\n`;
-    allSources.push('Current Session Results');
-  }
+  // Apply smart context selection with token budget
+  const contextContent = selectContextSections(context, contextSections);
   
   const systemPrompt = SYSTEM_PROMPTS[context];
-  const fullPrompt = `${systemPrompt}${contextContent}${sessionAwareness}\n\nUSER MESSAGE: ${message}\n\nProvide a helpful, empathetic response. Reference relevant context when applicable.`;
+  const fullPrompt = `${systemPrompt}${contextContent}\n\nUSER MESSAGE: ${message}\n\nProvide a helpful, empathetic response. Reference relevant context when applicable.`;
+  
+  // Log token usage for monitoring
+  const promptTokens = estimateTokens(fullPrompt);
+  if (promptTokens > CONTEXT_TOKEN_BUDGETS[context] + RESPONSE_BUFFER) {
+    console.warn(`Token budget exceeded for ${context}: ${promptTokens} tokens (budget: ${CONTEXT_TOKEN_BUDGETS[context] + RESPONSE_BUFFER})`);
+  }
   
   const chatSchema = {
     type: 'OBJECT',
@@ -251,7 +397,7 @@ export async function sendUnifiedChat(input: UnifiedChatInput): Promise<UnifiedC
       response: responseText,
       contextUsed: context,
       sources: [...new Set(allSources)],
-      tokensUsed: Math.ceil(fullPrompt.length / 4) + Math.ceil(responseText.length / 4),
+      tokensUsed: promptTokens + estimateTokens(responseText),
     };
   } catch (error) {
     console.error('Unified chat error:', error);

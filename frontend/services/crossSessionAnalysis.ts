@@ -295,28 +295,45 @@ class CrossSessionAnalysisService {
   }
 
   // Get enhanced context for AI generation using cross-session data
-  async getEnhancedContext(userId: string, sessionType: SessionType): Promise<string> {
+  async getEnhancedContext(userId: string, sessionType: SessionType, maxTokens = 1500): Promise<string> {
     const embedding = this.getUserEmbedding(userId);
     const insights = this.getCrossSessionInsights(userId);
     const sessions = (await sessionService.getSessions(userId)).filter(s => s.sessionType === sessionType && s.result);
 
     let context = '';
+    let estimatedTokens = 0;
+
+    const addSection = (section: string, content: string) => {
+      const sectionContent = `${section}${content}\n`;
+      const sectionTokens = Math.ceil(sectionContent.length / 4);
+      if (estimatedTokens + sectionTokens <= maxTokens) {
+        context += sectionContent;
+        estimatedTokens += sectionTokens;
+      } else if (estimatedTokens < maxTokens) {
+        // Add truncated version
+        const remaining = maxTokens - estimatedTokens;
+        const truncated = sectionContent.slice(0, remaining * 4) + '\n[...truncated]';
+        context += truncated;
+      }
+    };
 
     if (embedding) {
-      context += `
+      const embeddingContent = `
 USER PROFILE EMBEDDING (${embedding.sessionCount} sessions):
 - Dominant Archetype(s): ${embedding.archetypeHistory.join(', ')}
 - Average Trait Profile: ${embedding.traitVector.map((v, i) => 
   ['Empathy', 'Logic', 'Integrity', 'Ambition', 'Resilience', 'Social Calibration'][i] + ': ' + Math.round(v * 100)
 ).join(', ')}
 `;
+      addSection('', embeddingContent);
     }
 
     if (insights.length > 0) {
-      context += `
+      const insightsContent = `
 CROSS-SESSION INSIGHTS:
 ${insights.slice(0, 3).map(i => `- ${i.title}: ${i.description}`).join('\n')}
 `;
+      addSection('', insightsContent);
     }
 
     if (sessions.length > 1) {
@@ -329,11 +346,12 @@ ${insights.slice(0, 3).map(i => `- ${i.title}: ${i.description}`).join('\n')}
         resilience: recentResults.reduce((a, r) => a + r.traits.resilience, 0) / recentResults.length,
         social_calibration: recentResults.reduce((a, r) => a + r.traits.social_calibration, 0) / recentResults.length,
       };
-      context += `
+      const sessionContent = `
 RECENT ${sessionType.toUpperCase()} SESSIONS BASELINE:
 - Average traits: ${Object.entries(avgTraits).map(([k, v]) => `${k}: ${Math.round(v)}`).join(', ')}
 - Common risk flags: ${[...new Set(recentResults.flatMap(r => r.riskAssessment.flags))].join(', ') || 'None'}
 `;
+      addSection('', sessionContent);
     }
 
     return context;

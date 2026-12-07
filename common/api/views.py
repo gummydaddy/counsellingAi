@@ -95,9 +95,10 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], url_path='context/(?P<session_type>[^/.]+)')
     def context(self, request, session_type=None):
         """Get learning context for a session type (used by AI service)."""
+        limit = int(request.query_params.get('limit', 3))
         insights = ClinicalInsight.objects.filter(
             session_type=session_type
-        ).order_by('-confidence_score', '-created_at')[:20]
+        ).order_by('-confidence_score', '-created_at')[:limit]
 
         if not insights.exists():
             return Response({'context': ''})
