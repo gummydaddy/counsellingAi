@@ -404,6 +404,77 @@ class CounsellingSessionViewSet(viewsets.ModelViewSet):
 
         return Response(CounsellingSessionSerializer(session).data)
 
+    @action(detail=True, methods=['post'], url_path='generate-result')
+    def generate_result(self, request, pk=None):
+        """Generate AI analysis result from existing session data."""
+        session = self.get_object()
+        
+        # Validate session has required data
+        if not session.assessment_answers:
+            return Response(
+                {'error': 'No assessment answers found. Cannot generate result.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Convert stored answers to format expected by AI service
+        answers = [
+            {'questionText': a.get('questionText', ''), 'userResponse': a.get('userResponse', '')}
+            for a in session.assessment_answers
+        ]
+        
+        # Call AI analysis
+        try:
+            from common.services import analyze_session_answers
+            result = analyze_session_answers(answers, session.session_type, str(session.user_id) if session.user_id else None)
+        except Exception as e:
+            return Response(
+                {'error': f'AI analysis failed: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+        
+        # Generate title based on result
+        type_labels = {
+            'school': 'Academic',
+            'medical': 'Medical',
+            'psychological': 'Psychological',
+            'career': 'Career',
+            'relationship': 'Relationship',
+        }
+        label = type_labels.get(session.session_type, session.session_type)
+        from datetime import datetime
+        date = datetime.now().strftime('%b %d')
+        archetype = result.get('archetype', '') if isinstance(result, dict) else ''
+        archetype_str = f' — {archetype}' if archetype else ''
+        session.title = f'{label} Session{archetype_str} ({date})'
+        
+        session.status = 'completed'
+        session.current_step = 'RESULTS'
+        session.analysis_completed = True
+        session.last_error = None
+        session.error_step = None
+        session.result = result
+        session.save()
+        
+        # Trigger insight extraction and cross-session analysis asynchronously
+        try:
+            from common.tasks import extract_insights_task
+            extract_insights_task.delay(str(session.id))
+        except ImportError:
+            # Celery not configured, run synchronously
+            try:
+                from common.services import InsightExtractionService
+                InsightExtractionService.extract_from_session(session)
+            except Exception:
+                pass
+        
+        try:
+            from common.services import CrossSessionAnalysisService
+            CrossSessionAnalysisService.update_user_embedding(str(session.user_id), session)
+        except Exception:
+            pass
+        
+        return Response(CounsellingSessionSerializer(session).data)
+
 
 @api_view(['POST'])
 @permission_classes([AllowAny])

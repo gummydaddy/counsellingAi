@@ -4,13 +4,13 @@ import { AnalysisResult, SessionType, Answer } from '../types.ts';
 import { generateMetaInsight } from '../services/geminiService.ts';
 import { KnowledgeBaseService } from '../services/knowledgeBaseService.ts';
 import ChatSession from './ChatSession.tsx';
+import { sessionService } from '../services/session.service.ts';
 import {
   Radar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, ResponsiveContainer, Tooltip
 } from 'recharts';
-import { sessionService } from '../services/session.service.ts';
 
 interface Props {
-  result: AnalysisResult;
+  result: AnalysisResult | null;
   answers: Answer[];
   onReset: () => void;
   sessionId?: string;
@@ -18,9 +18,21 @@ interface Props {
 }
 
 const ResultsView: React.FC<Props> = ({ result, answers, onReset, sessionId, userId }) => {
-  // Guard: if result is incomplete, show message
-  const hasResult = result && result.traits && typeof result.traits.empathy === 'number';
-  if (!hasResult) {
+  // Check if we have a valid result
+  const hasResult = result && result!.traits && typeof result!.traits.empathy === 'number';
+  
+  // Check if we can generate result (has sessionId, userId, and assessment answers)
+  const canGenerateResult = !!sessionId && !!userId && answers.length > 0 && !hasResult;
+  
+  const [isGeneratingResult, setIsGeneratingResult] = useState(false);
+  const [generateError, setGenerateError] = useState<string | null>(null);
+  const [isLearning, setIsLearning] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [hasLearned, setHasLearned] = useState(false);
+  const [experienceLevel, setExperienceLevel] = useState('Novice');
+
+  // If no result and can't generate, show in-progress message
+  if (!hasResult && !canGenerateResult) {
     return (
       <div className="w-full max-w-7xl mx-auto px-4 py-8 animate-fade-in pb-20">
         <div className="text-center py-12 px-4 max-w-lg mx-auto">
@@ -39,14 +51,76 @@ const ResultsView: React.FC<Props> = ({ result, answers, onReset, sessionId, use
     );
   }
 
-  const [isLearning, setIsLearning] = useState(false);
-  const [isDownloading, setIsDownloading] = useState(false);
-  const [hasLearned, setHasLearned] = useState(false);
-  const [experienceLevel, setExperienceLevel] = useState('Novice');
+  // If no result but can generate, show generate button
+  if (!hasResult && canGenerateResult) {
+    const handleGenerateResult = async () => {
+      setIsGeneratingResult(true);
+      setGenerateError(null);
+      try {
+        const updatedSession = await sessionService.generateResult(userId!, sessionId!);
+        if (updatedSession?.result) {
+          // Reload the page to show results - the parent App will re-render with new result
+          window.location.reload();
+        } else {
+          setGenerateError('Failed to generate result. Please try again.');
+        }
+      } catch (error) {
+        console.error('Generate result error:', error);
+        setGenerateError('Failed to generate result. Please try again.');
+      } finally {
+        setIsGeneratingResult(false);
+      }
+    };
 
-  const sessionType: SessionType = result.sessionType || 'school';
-  const riskLevel = result.riskAssessment?.level || 'Low';
-  const isHighRisk = result.riskAssessment?.isConcern || riskLevel === 'High' || riskLevel === 'Critical';
+    return (
+      <div className="w-full max-w-7xl mx-auto px-4 py-8 animate-fade-in pb-20">
+        <div className="text-center py-12 px-4 max-w-lg mx-auto">
+          <div className="mb-6 inline-flex items-center justify-center w-16 h-16 bg-brand-100 rounded-full text-brand-600">
+            <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+            </svg>
+          </div>
+          <h3 className="text-xl font-bold text-slate-800 mb-2">Session Completed - Results Pending</h3>
+          <p className="text-slate-600 mb-6 max-w-md mx-auto">
+            Your session has been completed but the AI analysis didn't generate results automatically. 
+            Click the button below to generate your personalized counseling report from your session data.
+          </p>
+          
+          {generateError && (
+            <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">
+              {generateError}
+            </div>
+          )}
+          
+          <button 
+            onClick={handleGenerateResult}
+            disabled={isGeneratingResult}
+            className="px-8 py-3 bg-brand-600 text-white rounded-xl font-bold shadow-lg shadow-brand-100 flex items-center justify-center gap-2 mx-auto disabled:opacity-50"
+          >
+            {isGeneratingResult ? (
+              <>
+                <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2"></span>
+                Generating Results...
+              </>
+            ) : (
+              <>
+                <span className="mr-2">🔄</span> Generate Results
+              </>
+            )}
+          </button>
+          
+          <button onClick={onReset} className="mt-4 px-8 py-3 bg-slate-600 text-white rounded-xl font-bold shadow-lg">
+            Back to Welcome
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Normal result display
+  const sessionType: SessionType = result!.sessionType || 'school';
+  const riskLevel = result!.riskAssessment?.level || 'Low';
+  const isHighRisk = result!.riskAssessment?.isConcern || riskLevel === 'High' || riskLevel === 'Critical';
 
   const generateReport = useCallback(() => {
     const now = new Date().toLocaleDateString('en-US', { 
@@ -64,39 +138,39 @@ MINDPATH AI - PROFESSIONAL COUNSELING REPORT
 
 Report Generated: ${now}
 Session Type: ${sessionType.charAt(0).toUpperCase() + sessionType.slice(1)} Counseling
-Archetype: ${result.archetype}
+Archetype: ${result!.archetype}
 
 PROFESSIONAL ARCHETYPE
 ======================
-${result.archetype}
-${result.archetypeDescription}
+${result!.archetype}
+${result!.archetypeDescription}
 
 RISK ASSESSMENT
 ===============
 Level: ${riskLevel}
-Flags: ${result.riskAssessment.flags.join(', ') || 'None'}
-Detailed Analysis: ${result.riskAssessment.detailedAnalysis}
+Flags: ${result!.riskAssessment.flags.join(', ') || 'None'}
+Detailed Analysis: ${result!.riskAssessment.detailedAnalysis}
 
 CLINICAL TRAIT SIGNATURE
 ========================
-Empathy: ${result.traits.empathy}/100
-Logic: ${result.traits.logic}/100
-Integrity: ${result.traits.integrity}/100
-Ambition: ${result.traits.ambition}/100
-Resilience: ${result.traits.resilience}/100
-Social Calibration: ${result.traits.social_calibration}/100
+Empathy: ${result!.traits.empathy}/100
+Logic: ${result!.traits.logic}/100
+Integrity: ${result!.traits.integrity}/100
+Ambition: ${result!.traits.ambition}/100
+Resilience: ${result!.traits.resilience}/100
+Social Calibration: ${result!.traits.social_calibration}/100
 
 COUNSELING ADVICE
 =================
-${result.counselingAdvice}
+${result!.counselingAdvice}
 
-${result.professionalDiagnosis ? `PROFESSIONAL DIAGNOSIS\n====================\n${result.professionalDiagnosis}\n` : ''}
-${result.rootCauses?.length ? `ROOT CAUSES\n===========\n${result.rootCauses.map((c, i) => `${i+1}. ${c}`).join('\n')}\n` : ''}
-${result.primaryPrecautions?.length ? `PRIMARY PRECAUTIONS\n==================\n${result.primaryPrecautions.map((p, i) => `${i+1}. ${p}`).join('\n')}\n` : ''}
-${result.suggestedMedicines?.length ? `SUGGESTED SUPPORT (OTC Only)\n===========================\n${result.suggestedMedicines.join(', ')}\n` : ''}
-${result.suggestedActionPlan?.length ? `ACTION PLAN\n===========\n${result.suggestedActionPlan.map((step, i) => `${i+1}. ${step}`).join('\n')}\n` : ''}
-${result.careerPathSuggestions?.length ? `CAREER PATH SUGGESTIONS\n=======================\n${result.careerPathSuggestions.map((p, i) => `${i+1}. ${p.title} - ${p.description} (${p.strategicFit})`).join('\n')}\n` : ''}
-${result.interpersonalStrategy ? `INTERPERSONAL STRATEGY\n======================\n${result.interpersonalStrategy}\n` : ''}
+${result!.professionalDiagnosis ? `PROFESSIONAL DIAGNOSIS\n====================\n${result!.professionalDiagnosis}\n` : ''}
+${result!.rootCauses?.length ? `ROOT CAUSES\n===========\n${result!.rootCauses.map((c, i) => `${i+1}. ${c}`).join('\n')}\n` : ''}
+${result!.primaryPrecautions?.length ? `PRIMARY PRECAUTIONS\n==================\n${result!.primaryPrecautions.map((p, i) => `${i+1}. ${p}`).join('\n')}\n` : ''}
+${result!.suggestedMedicines?.length ? `SUGGESTED SUPPORT (OTC Only)\n===========================\n${result!.suggestedMedicines.join(', ')}\n` : ''}
+${result!.suggestedActionPlan?.length ? `ACTION PLAN\n===========\n${result!.suggestedActionPlan.map((step, i) => `${i+1}. ${step}`).join('\n')}\n` : ''}
+${result!.careerPathSuggestions?.length ? `CAREER PATH SUGGESTIONS\n=======================\n${result!.careerPathSuggestions.map((p, i) => `${i+1}. ${p.title} - ${p.description} (${p.strategicFit})`).join('\n')}\n` : ''}
+${result!.interpersonalStrategy ? `INTERPERSONAL STRATEGY\n======================\n${result!.interpersonalStrategy}\n` : ''}
 
 DISCLAIMER: This report is generated by AI for informational purposes only and should not replace professional medical, psychological, or legal advice. Please consult qualified professionals for your specific situation.
 
@@ -116,7 +190,7 @@ Generated by MindPath AI Counseling Platform
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `MindPath-${sessionType}-${result.archetype.replace(/\s+/g, '-')}-${Date.now()}.txt`;
+      a.download = `MindPath-${sessionType}-${result!.archetype.replace(/\s+/g, '-')}-${Date.now()}.txt`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -174,12 +248,12 @@ Generated by MindPath AI Counseling Platform
 
   const labels = getTraitLabels(sessionType);
   const radarData = [
-    { subject: labels[0], Value: result.traits.empathy, fullMark: 100 },
-    { subject: labels[1], Value: result.traits.logic, fullMark: 100 },
-    { subject: labels[2], Value: result.traits.integrity, fullMark: 100 },
-    { subject: labels[3], Value: result.traits.resilience, fullMark: 100 },
-    { subject: labels[4], Value: result.traits.ambition, fullMark: 100 },
-    { subject: labels[5], Value: result.traits.social_calibration, fullMark: 100 },
+    { subject: labels[0], Value: result!.traits.empathy, fullMark: 100 },
+    { subject: labels[1], Value: result!.traits.logic, fullMark: 100 },
+    { subject: labels[2], Value: result!.traits.integrity, fullMark: 100 },
+    { subject: labels[3], Value: result!.traits.resilience, fullMark: 100 },
+    { subject: labels[4], Value: result!.traits.ambition, fullMark: 100 },
+    { subject: labels[5], Value: result!.traits.social_calibration, fullMark: 100 },
   ];
 
   const getSessionTheme = (type: SessionType) => {
@@ -251,9 +325,9 @@ Generated by MindPath AI Counseling Platform
             <div className={`absolute top-0 right-0 p-4 opacity-5 text-6xl`}>{theme.icon}</div>
             <h2 className="text-xs font-black tracking-widest text-slate-400 uppercase mb-3">Professional Archetype</h2>
             <h1 className={`text-3xl font-extrabold mb-4 leading-none ${isHighRisk ? 'text-red-700' : theme.color}`}>
-              {result.archetype}
+              {result!.archetype}
             </h1>
-            <p className="text-slate-600 leading-relaxed text-sm font-medium">{result.archetypeDescription}</p>
+            <p className="text-slate-600 leading-relaxed text-sm font-medium">{result!.archetypeDescription}</p>
           </div>
 
           <div className={`p-6 rounded-3xl border-2 shadow-sm ${isHighRisk ? 'bg-red-50 border-red-200' : 'bg-white border-slate-200'}`}>
@@ -262,7 +336,7 @@ Generated by MindPath AI Counseling Platform
                <span className={`px-3 py-1 rounded-full text-[10px] font-black uppercase ${isHighRisk ? 'bg-red-600 text-white' : 'bg-slate-100 text-slate-500'}`}>{riskLevel}</span>
              </div>
              <p className="text-sm text-slate-700 italic border-l-4 border-slate-200 pl-4 py-1 leading-relaxed">
-               {result.riskAssessment.detailedAnalysis}
+               {result!.riskAssessment.detailedAnalysis}
              </p>
           </div>
         </div>
@@ -280,12 +354,12 @@ Generated by MindPath AI Counseling Platform
                <div className="space-y-6 animate-fade-in">
                  <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
                     <p className="text-xs font-bold text-slate-400 mb-2 uppercase">Diagnosis</p>
-                    <p className="text-slate-800 font-semibold">{result.professionalDiagnosis || "Observation ongoing."}</p>
+                    <p className="text-slate-800 font-semibold">{result!.professionalDiagnosis || "Observation ongoing."}</p>
                  </div>
                  <div>
                     <p className="text-xs font-bold text-slate-400 mb-2 uppercase">Suggested Precautions</p>
                     <ul className="space-y-2">
-                      {result.primaryPrecautions?.map((p, i) => (
+                      {result!.primaryPrecautions?.map((p, i) => (
                         <li key={i} className="text-sm text-slate-600 flex gap-2">
                           <span className="text-red-400">•</span> {p}
                         </li>
@@ -294,7 +368,7 @@ Generated by MindPath AI Counseling Platform
                  </div>
                  <div className="mt-auto p-4 bg-red-50 rounded-2xl border border-red-100">
                     <p className="text-xs font-bold text-red-800 mb-2 uppercase">Suggested Support (OTC Only)</p>
-                    <p className="text-sm text-red-700 font-medium italic">"{result.suggestedMedicines?.join(', ') || 'Consult a physical doctor for specific medication.'}"</p>
+                    <p className="text-sm text-red-700 font-medium italic">"{result!.suggestedMedicines?.join(', ') || 'Consult a physical doctor for specific medication.'}"</p>
                     <p className="text-[10px] text-red-400 mt-2 uppercase font-black">Educational Purposes Only</p>
                  </div>
                </div>
@@ -306,7 +380,7 @@ Generated by MindPath AI Counseling Platform
                  <div>
                     <p className="text-xs font-bold text-slate-400 mb-2 uppercase">Diagnostic Root Causes</p>
                     <div className="space-y-2">
-                      {result.rootCauses?.map((c, i) => (
+                      {result!.rootCauses?.map((c, i) => (
                         <div key={i} className="p-3 bg-purple-50 text-purple-800 text-xs font-bold rounded-xl border border-purple-100">
                           {c}
                         </div>
@@ -315,7 +389,7 @@ Generated by MindPath AI Counseling Platform
                  </div>
                  <div>
                     <p className="text-xs font-bold text-slate-400 mb-2 uppercase">Therapeutic Focus</p>
-                    <p className="text-sm text-slate-700 leading-relaxed font-medium">{result.counselingAdvice}</p>
+                    <p className="text-sm text-slate-700 leading-relaxed font-medium">{result!.counselingAdvice}</p>
                  </div>
                </div>
              )}
@@ -326,13 +400,13 @@ Generated by MindPath AI Counseling Platform
                  <div className="p-5 bg-indigo-50/50 rounded-2xl border border-indigo-100">
                     <p className="text-xs font-black text-indigo-400 mb-2 uppercase">Strategy Overview</p>
                     <p className="text-sm text-indigo-900 font-medium leading-relaxed italic">
-                      {sessionType === 'relationship' ? result.interpersonalStrategy : result.counselingAdvice}
+                      {sessionType === 'relationship' ? result!.interpersonalStrategy : result!.counselingAdvice}
                     </p>
                  </div>
                  <div>
                     <p className="text-xs font-bold text-slate-400 mb-2 uppercase">Milestone Action Plan</p>
                     <div className="space-y-3">
-                      {(result.suggestedActionPlan || result.careerPathSuggestions.map(p => p.title)).map((item, i) => (
+                      {(result!.suggestedActionPlan || result!.careerPathSuggestions.map(p => p.title)).map((item, i) => (
                         <div key={i} className="flex items-center gap-3">
                           <div className={`w-6 h-6 rounded-full ${theme.bg} ${theme.color} flex items-center justify-center text-[10px] font-black border ${theme.border}`}>
                             {i+1}
@@ -371,7 +445,7 @@ Generated by MindPath AI Counseling Platform
              <div className="mt-6 w-full pt-6 border-t border-slate-100">
                 <p className="text-[10px] text-slate-400 font-black uppercase text-center mb-4">Recommended Career Pathings</p>
                 <div className="flex flex-wrap gap-2 justify-center">
-                   {result.careerPathSuggestions.slice(0, 3).map((p, i) => (
+                   {result!.careerPathSuggestions.slice(0, 3).map((p, i) => (
                      <span key={i} className={`px-3 py-1 rounded-lg text-[10px] font-bold border ${theme.border} ${theme.bg} ${theme.color}`}>
                        {p.title}
                      </span>

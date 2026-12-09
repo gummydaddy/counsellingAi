@@ -652,7 +652,7 @@ const App: React.FC = () => {
           </div>
         )}
 
-        {step === AppStep.RESULTS && result && (
+        {step === AppStep.RESULTS && (
           <ResultsView 
             result={result} 
             answers={sessionAnswers} 
