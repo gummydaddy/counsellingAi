@@ -63,7 +63,12 @@ class AIAnalysisService:
             return {'api_key': generic, 'provider': self._detect_provider(generic)}
         
         raise ValueError("No API key configured")
-    
+
+    def _get_api_key_for_provider(self, provider: str) -> str:
+        """Get API key for a specific provider."""
+        keys = self._get_api_keys()
+        return keys.get(provider, '')
+
     def _summarize_qa(self, answers: List[Dict[str, Any]]) -> str:
         """Summarize QA history to fit within token budget."""
         full = "\n\n".join([f"Q: {a['questionText']}\nA: {a['userResponse']}" for a in answers])
@@ -211,6 +216,42 @@ Provide a complete JSON response with all required fields."""
         
         text = data.get('content', [{}])[0].get('text', '')
         return json.loads(text)
+
+    def _call_kira(self, api_key: str, prompt: str, system_prompt: str) -> Dict:
+        """Call Kira AI API (OpenAI-compatible at https://kiraai.vn/api/v1)."""
+        if not api_key:
+            raise ValueError("Kira AI API key not configured")
+        
+        # Get Kira model from environment, default to kira-mini-1.0
+        model = os.environ.get('KIRA_MODEL') or os.environ.get('VITE_KIRA_MODEL') or 'kira-mini-1.0'
+        # Safeguard: if model looks like an API key (starts with kira_), use default
+        if model.startswith('kira_'):
+            model = 'kira-mini-1.0'
+        
+        url = 'https://kiraai.vn/api/v1/chat/completions'
+        headers = {
+            'Authorization': f'Bearer {api_key}',
+            'Content-Type': 'application/json',
+        }
+        
+        # Kira may not support response_format: json_object, so we don't use it
+        # Instead we rely on the system prompt to enforce JSON output
+        payload = {
+            'model': model,
+            'messages': [
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': prompt}
+            ],
+            'temperature': 0.1,
+            'max_tokens': 4000,
+        }
+        
+        response = requests.post(url, json=payload, headers=headers, timeout=60)
+        response.raise_for_status()
+        data = response.json()
+        
+        text = data.get('choices', [{}])[0].get('message', {}).get('content', '')
+        return json.loads(text)
     
     def analyze_session(self, answers: List[Dict[str, Any]], session_type: str, user_id: Optional[str] = None) -> Dict:
         """
@@ -281,34 +322,58 @@ IMPORTANT: You must output ONLY valid JSON matching this schema:
         
         prompt = self._build_analysis_prompt(answers, session_type)
         
-        try:
-            if provider == 'gemini':
-                result = self._call_gemini(api_key, prompt, schema)
-            elif provider in ['openrouter', 'openai', 'groq']:
-                base_urls = {
-                    'openrouter': 'https://openrouter.ai/api/v1',
-                    'openai': 'https://api.openai.com/v1',
-                    'groq': 'https://api.groq.com/openai/v1',
-                }
-                models = {
-                    'openrouter': 'google/gemini-flash-1.5',
-                    'openai': 'gpt-4o',
-                    'groq': 'llama-3.3-70b-versatile',
-                }
-                result = self._call_openai_compatible(api_key, base_urls[provider], models[provider], prompt, system_prompt)
-            elif provider == 'anthropic':
-                result = self._call_anthropic(api_key, prompt, system_prompt)
-            else:
-                raise ValueError(f"Provider {provider} not supported")
-            
-            # Ensure session_type is in result
-            result['sessionType'] = session_type
-            return result
-            
-        except requests.exceptions.RequestException as e:
-            raise RuntimeError(f"AI API request failed: {str(e)}")
-        except json.JSONDecodeError as e:
-            raise RuntimeError(f"Invalid JSON response from AI: {str(e)}")
+        prompt = self._build_analysis_prompt(answers, session_type)
+        
+        # Try providers in order with fallback
+        provider_order = ['gemini', 'openrouter', 'openai', 'groq', 'anthropic', 'kira']
+        
+        # Move the configured provider to the front if it's in the list
+        if provider in provider_order:
+            provider_order.remove(provider)
+            provider_order.insert(0, provider)
+        
+        last_error = None
+        for attempt_provider in provider_order:
+            attempt_key = self._get_api_key_for_provider(attempt_provider)
+            if not attempt_key:
+                continue
+                
+            try:
+                if attempt_provider == 'gemini':
+                    result = self._call_gemini(attempt_key, prompt, schema)
+                elif attempt_provider in ['openrouter', 'openai', 'groq']:
+                    base_urls = {
+                        'openrouter': 'https://openrouter.ai/api/v1',
+                        'openai': 'https://api.openai.com/v1',
+                        'groq': 'https://api.groq.com/openai/v1',
+                    }
+                    models = {
+                        'openrouter': 'google/gemini-flash-1.5',
+                        'openai': 'gpt-4o',
+                        'groq': 'llama-3.3-70b-versatile',
+                    }
+                    result = self._call_openai_compatible(attempt_key, base_urls[attempt_provider], models[attempt_provider], prompt, system_prompt)
+                elif attempt_provider == 'anthropic':
+                    result = self._call_anthropic(attempt_key, prompt, system_prompt)
+                elif attempt_provider == 'kira':
+                    result = self._call_kira(attempt_key, prompt, system_prompt)
+                else:
+                    continue
+                
+                # Ensure session_type is in result
+                result['sessionType'] = session_type
+                return result
+                
+            except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
+                last_error = e
+                continue
+        
+        # If all providers failed
+        if last_error:
+            if isinstance(last_error, json.JSONDecodeError):
+                raise RuntimeError(f"Invalid JSON response from all AI providers: {str(last_error)}")
+            raise RuntimeError(f"All AI providers failed. Last error: {str(last_error)}")
+        raise RuntimeError("No AI providers available (no API keys configured)")
 
 
 # Singleton instance
