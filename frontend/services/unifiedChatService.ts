@@ -54,14 +54,14 @@ const CONTEXT_SOURCE_LABELS: Record<ChatContext, string> = {
 
 // Token budget per context type (input tokens)
 const CONTEXT_TOKEN_BUDGETS: Record<ChatContext, number> = {
-  general: 1500,
-  knowledge_base: 2000,
-  medical: 2000,
-  psychological: 2000,
-  career: 2000,
-  relationship: 2000,
-  school: 2000,
-  cross_session: 2500,
+  general: 1200,
+  knowledge_base: 1500,
+  medical: 1500,
+  psychological: 1500,
+  career: 1500,
+  relationship: 1500,
+  school: 1500,
+  cross_session: 2000,
 };
 
 // Reserve tokens for system prompt, user message, and response
@@ -135,10 +135,33 @@ async function getCurrentSessionContext(sessionId: string, userId: string): Prom
   }
 }
 
-function buildSessionAwarenessPrompt(sessionContext: SessionContextData | null): string {
+function buildSessionAwarenessPrompt(sessionContext: SessionContextData | null, contextType: ChatContext = 'general'): string {
   if (!sessionContext) return '';
   
   const { answers, result, counselorNotes, sessionType } = sessionContext;
+  
+  // For general context: last 3 Q&A only, no result details
+  if (contextType === 'general') {
+    let prompt = `\n\nCURRENT SESSION AWARENESS (${sessionType.toUpperCase()}):\n`;
+    
+    if (counselorNotes) {
+      prompt += `Counselor Notes: ${counselorNotes}\n`;
+    }
+    
+    if (answers && answers.length > 0) {
+      // Only last 3 Q&A for general context
+      const recentAnswers = answers.slice(-3);
+      prompt += `Recent Responses (${recentAnswers.length} of ${answers.length}):\n`;
+      recentAnswers.forEach(a => {
+        prompt += `- Q: ${a.questionText}\n  A: ${a.userResponse}\n`;
+      });
+    }
+    
+    // NO result details for general context
+    return prompt;
+  }
+  
+  // For other contexts that might use this (legacy support)
   let prompt = `\n\nCURRENT SESSION AWARENESS (${sessionType.toUpperCase()}):\n`;
   
   if (counselorNotes) {
@@ -147,7 +170,6 @@ function buildSessionAwarenessPrompt(sessionContext: SessionContextData | null):
   
   if (answers && answers.length > 0) {
     if (answers.length > 8) {
-      // Use AI summarization for long answer histories
       const summarized = aiService.summarizeQA(answers);
       prompt += `Session Responses (${answers.length} answers, summarized):\n${summarized}\n`;
     } else {
@@ -309,30 +331,25 @@ export async function sendUnifiedChat(input: UnifiedChatInput): Promise<UnifiedC
     };
   }
   
-  const sessionAwareness = buildSessionAwarenessPrompt(sessionContext);
-  
-  // Build context sections with priorities
+  // Build context sections based on context type - each type gets ONLY what it needs
   const contextSections: { section: string; content: string; priority: number }[] = [];
   const allSources: string[] = [];
   
-  // Always include session awareness (high priority)
-  if (sessionAwareness) {
-    contextSections.push({ section: 'session_awareness', content: sessionAwareness, priority: 10 });
-  }
-  
-  // Always include latest session result (high priority)
-  if (sessionContext?.result) {
-    const resultContent = `\n\nLATEST SESSION RESULT:\n- Archetype: ${sessionContext.result.archetype}\n- Risk: ${sessionContext.result.riskAssessment.level}\n- Advice: ${sessionContext.result.counselingAdvice}`;
-    contextSections.push({ section: 'session_result', content: resultContent, priority: 9 });
-    allSources.push('Current Session Results');
-  }
-  
-  // Context-specific sections with appropriate priorities
   switch (context) {
+    case 'general': {
+      // General: only session awareness (last 3 Q&A), NO session_result, NO KB, NO cross-session
+      const sessionAwareness = buildSessionAwarenessPrompt(sessionContext, 'general');
+      if (sessionAwareness) {
+        contextSections.push({ section: 'session_awareness', content: sessionAwareness, priority: 10 });
+      }
+      break;
+    }
+    
     case 'knowledge_base': {
+      // Knowledge_base: only KB semantic search (3 chunks), NO session_awareness, NO session_result
       const kbResult = await buildKnowledgeBaseContext(userId, sessionId, message, sessionContext?.sessionType);
       if (kbResult.context) {
-        contextSections.push({ section: 'knowledge_base', content: kbResult.context, priority: 8 });
+        contextSections.push({ section: 'knowledge_base', content: kbResult.context, priority: 10 });
         allSources.push(...kbResult.sources);
       }
       break;
@@ -343,29 +360,42 @@ export async function sendUnifiedChat(input: UnifiedChatInput): Promise<UnifiedC
     case 'career':
     case 'relationship':
     case 'school': {
+      // Domain contexts: minimal session_result (archetype + risk + 1 key field) + domain KB
+      // NO session_awareness
+      if (sessionContext?.result) {
+        const r = sessionContext.result;
+        let keyField = '';
+        switch (context) {
+          case 'medical': keyField = r.professionalDiagnosis || r.primaryPrecautions?.join('; ') || ''; break;
+          case 'psychological': keyField = r.rootCauses?.join('; ') || r.counselingAdvice || ''; break;
+          case 'career': keyField = r.suggestedActionPlan?.join('; ') || r.careerPathSuggestions?.map(c => c.title).join('; ') || ''; break;
+          case 'relationship': keyField = r.interpersonalStrategy || r.counselingAdvice || ''; break;
+          case 'school': keyField = r.suggestedActionPlan?.join('; ') || r.careerPathSuggestions?.map(c => c.title).join('; ') || ''; break;
+        }
+        const resultContent = `\n\nSESSION RESULT (${context.toUpperCase()}):\n- Archetype: ${r.archetype}\n- Risk: ${r.riskAssessment.level}\n- Key: ${keyField || r.counselingAdvice || 'N/A'}`;
+        contextSections.push({ section: 'session_result', content: resultContent, priority: 9 });
+        allSources.push('Current Session Results');
+      }
+      
+      // Add domain-specific KB
       const stResult = await buildSessionTypeContext(userId, sessionId, context, sessionContext?.sessionType);
       if (stResult.context) {
-        contextSections.push({ section: 'domain_knowledge', content: stResult.context, priority: 7 });
+        contextSections.push({ section: 'domain_knowledge', content: stResult.context, priority: 8 });
         allSources.push(...stResult.sources);
       }
       break;
     }
     
     case 'cross_session': {
-      // Cross-session gets the largest budget, leave room for other sections
-      const csMaxTokens = CONTEXT_TOKEN_BUDGETS[context] - 500;
+      // Cross_session: only cross_session patterns (max 1500), NO session_awareness, NO session_result, NO domain KBs
+      const csMaxTokens = 1500; // Hard limit for cross-session patterns
       const csResult = await buildCrossSessionContext(userId, sessionId, sessionContext?.sessionType, csMaxTokens);
       if (csResult.context) {
-        contextSections.push({ section: 'cross_session', content: csResult.context, priority: 7 });
+        contextSections.push({ section: 'cross_session', content: csResult.context, priority: 10 });
         allSources.push(...csResult.sources);
       }
       break;
     }
-    
-    case 'general':
-    default:
-      // Only session awareness and result for general context
-      break;
   }
   
   // Apply smart context selection with token budget
