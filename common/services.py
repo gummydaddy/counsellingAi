@@ -24,6 +24,10 @@ class AIAnalysisService:
             'anthropic': os.environ.get('ANTHROPIC_API_KEY') or getattr(settings, 'ANTHROPIC_API_KEY', ''),
             'groq': os.environ.get('GROQ_API_KEY') or getattr(settings, 'GROQ_API_KEY', ''),
             'kira': os.environ.get('KIRA_API_KEY') or getattr(settings, 'KIRA_API_KEY', ''),
+            # Dedicated keys for specific tasks
+            'chat': os.environ.get('CHAT_API_KEY') or getattr(settings, 'CHAT_API_KEY', ''),
+            'result': os.environ.get('RESULT_API_KEY') or getattr(settings, 'RESULT_API_KEY', ''),
+            'session': os.environ.get('SESSION_API_KEY') or getattr(settings, 'SESSION_API_KEY', ''),
         }
     
     def _detect_provider(self, key: str) -> str:
@@ -63,6 +67,40 @@ class AIAnalysisService:
             return {'api_key': generic, 'provider': self._detect_provider(generic)}
         
         raise ValueError("No API key configured")
+
+    def _get_task_config(self, task_type: str) -> Dict[str, str]:
+        """Get AI provider configuration for a specific task type.
+        
+        Args:
+            task_type: 'chat' | 'analyze' | 'generate-result' | 'default'
+        """
+        keys = self._get_api_keys()
+        
+        # Task-specific keys
+        task_keys = {
+            'chat': 'chat',
+            'analyze': 'session',
+            'generate-result': 'result',
+        }
+        
+        task_key = task_keys.get(task_type)
+        if task_key and keys.get(task_key):
+            return {'api_key': keys[task_key], 'provider': self._detect_provider(keys[task_key])}
+        
+        # Fall back to default provider selection
+        return self._get_active_config()
+
+    def _get_chat_config(self) -> Dict[str, str]:
+        """Get config for chat tasks."""
+        return self._get_task_config('chat')
+
+    def _get_analyze_config(self) -> Dict[str, str]:
+        """Get config for session analysis tasks."""
+        return self._get_task_config('analyze')
+
+    def _get_result_config(self) -> Dict[str, str]:
+        """Get config for result generation tasks."""
+        return self._get_task_config('generate-result')
 
     def _get_api_key_for_provider(self, provider: str) -> str:
         """Get API key for a specific provider."""
@@ -253,7 +291,7 @@ Provide a complete JSON response with all required fields."""
         text = data.get('choices', [{}])[0].get('message', {}).get('content', '')
         return json.loads(text)
     
-    def analyze_session(self, answers: List[Dict[str, Any]], session_type: str, user_id: Optional[str] = None) -> Dict:
+    def analyze_session(self, answers: List[Dict[str, Any]], session_type: str, user_id: Optional[str] = None, task_type: str = 'analyze') -> Dict:
         """
         Main entry point: analyze session answers and return complete analysis result.
         
@@ -261,11 +299,12 @@ Provide a complete JSON response with all required fields."""
             answers: List of {'questionText': str, 'userResponse': str}
             session_type: One of 'school', 'medical', 'psychological', 'career', 'relationship'
             user_id: Optional user ID for cross-session context
-            
+            task_type: Task type for API key selection ('chat' | 'analyze' | 'generate-result' | 'default')
+             
         Returns:
             Complete analysis result dict matching AnalysisResult type
         """
-        config = self._get_active_config()
+        config = self._get_task_config(task_type)
         api_key = config['api_key']
         provider = config['provider']
         
@@ -381,6 +420,6 @@ ai_analysis_service = AIAnalysisService()
 
 
 # Convenience function
-def analyze_session_answers(answers: List[Dict[str, Any]], session_type: str, user_id: Optional[str] = None) -> Dict:
+def analyze_session_answers(answers: List[Dict[str, Any]], session_type: str, user_id: Optional[str] = None, task_type: str = 'analyze') -> Dict:
     """Analyze session answers and return complete result."""
-    return ai_analysis_service.analyze_session(answers, session_type, user_id)
+    return ai_analysis_service.analyze_session(answers, session_type, user_id, task_type)

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { AppStep, Answer, AnalysisResult, Question, MCQAnswer, SessionType, CounsellingSession, SessionStatus, AssessmentPhase } from './types.ts';
 import type { User, InstitutionLoginResponse } from './services/auth.service.ts';
 import { SESSION_MCQ_POOLS } from './constants.ts';
-import { analyzeStudentAnswers, generatePhase1Questions, generateRapportQuestion, generateDeepDiveQuestions } from './services/geminiService.ts';
+import { analyzeStudentAnswersViaProxy, generatePhase1Questions, generateRapportQuestion, generateDeepDiveQuestions } from './services/geminiService.ts';
 import { KnowledgeBaseService } from './services/knowledgeBaseService.ts';
 import { authService } from './services/auth.service.ts';
 import { sessionService } from './services/session.service.ts';
@@ -268,7 +268,7 @@ const App: React.FC = () => {
 
     await updateStep(AppStep.ANALYZING);
     try {
-      const analysis = await analyzeStudentAnswers(answers, sessionType, currentUser?.id);
+      const analysis = await analyzeStudentAnswersViaProxy(answers, sessionType, currentUser?.id);
       setResult(analysis);
 
       // Complete the session

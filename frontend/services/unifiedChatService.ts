@@ -410,17 +410,17 @@ export async function sendUnifiedChat(input: UnifiedChatInput): Promise<UnifiedC
     console.warn(`Token budget exceeded for ${context}: ${promptTokens} tokens (budget: ${CONTEXT_TOKEN_BUDGETS[context] + RESPONSE_BUFFER})`);
   }
   
-  const chatSchema = {
-    type: 'OBJECT',
-    properties: {
-      response: { type: 'STRING' },
-      suggestions: { type: 'ARRAY', items: { type: 'STRING' } },
-    },
-    required: ['response'],
-  };
-  
   try {
-    const res = await aiService.generateContent<any>(fullPrompt, chatSchema, systemPrompt);
+    // Use proxy with CHAT_API_KEY for chat sessions
+    const res = await aiService.chatViaProxy({
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: fullPrompt }
+      ],
+      task_type: 'chat',
+      temperature: 0.7,
+      max_tokens: 2000,
+    });
     const responseText = res.response || "I'm here to help. Could you tell me more about what you'd like to explore?";
     
     return {

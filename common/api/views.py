@@ -422,10 +422,10 @@ class CounsellingSessionViewSet(viewsets.ModelViewSet):
             for a in session.assessment_answers
         ]
         
-        # Call AI analysis
+        # Call AI analysis with RESULT_API_KEY
         try:
             from common.services import analyze_session_answers
-            result = analyze_session_answers(answers, session.session_type, str(session.user_id) if session.user_id else None)
+            result = analyze_session_answers(answers, session.session_type, str(session.user_id) if session.user_id else None, task_type='generate-result')
         except Exception as e:
             return Response(
                 {'error': f'AI analysis failed: {str(e)}'},
@@ -481,9 +481,10 @@ class CounsellingSessionViewSet(viewsets.ModelViewSet):
 def ai_chat_proxy(request):
     """
     Proxy endpoint for AI chat requests to avoid CORS issues.
-    Accepts: { provider, model, messages, context, temperature, max_tokens }
+    Accepts: { provider, model, messages, context, temperature, max_tokens, task_type }
     Returns: { response, tokens, model }
     Handles: OpenAI, OpenRouter, Anthropic, Kira AI, Google Gemini
+    task_type: 'chat' | 'analyze' | 'generate-result' | 'default' - determines which API key to use
     """
     try:
         provider = request.data.get('provider', 'gemini')
@@ -492,6 +493,7 @@ def ai_chat_proxy(request):
         temperature = request.data.get('temperature', 0.7)
         max_tokens = request.data.get('max_tokens', 2000)
         stream = request.data.get('stream', False)
+        task_type = request.data.get('task_type', 'default')  # 'chat' | 'analyze' | 'generate-result' | 'default'
         
         if not messages:
             return Response(
@@ -499,7 +501,7 @@ def ai_chat_proxy(request):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        # Get API keys from environment
+        # Get API keys from environment with task-specific keys
         api_keys = {
             'gemini': os.environ.get('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', ''),
             'openrouter': os.environ.get('OPENROUTER_API_KEY') or getattr(settings, 'OPENROUTER_API_KEY', ''),
@@ -507,14 +509,28 @@ def ai_chat_proxy(request):
             'anthropic': os.environ.get('ANTHROPIC_API_KEY') or getattr(settings, 'ANTHROPIC_API_KEY', ''),
             'groq': os.environ.get('GROQ_API_KEY') or getattr(settings, 'GROQ_API_KEY', ''),
             'kira': os.environ.get('KIRA_API_KEY') or getattr(settings, 'KIRA_API_KEY', ''),
+            # Task-specific keys
+            'chat': os.environ.get('CHAT_API_KEY') or getattr(settings, 'CHAT_API_KEY', ''),
+            'analyze': os.environ.get('SESSION_API_KEY') or getattr(settings, 'SESSION_API_KEY', ''),
+            'generate-result': os.environ.get('RESULT_API_KEY') or getattr(settings, 'RESULT_API_KEY', ''),
         }
         
-        api_key = api_keys.get(provider)
-        if not api_key and provider != 'gemini':
-            return Response(
-                {'error': f'No API key configured for provider: {provider}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+        # Determine which key to use based on task_type
+        task_key = api_keys.get(task_type)
+        if task_key:
+            # Use task-specific key with auto-detected provider
+            from common.services import AIAnalysisService
+            service = AIAnalysisService()
+            provider = service._detect_provider(task_key)
+            api_key = task_key
+        else:
+            # Fall back to provider-specific key
+            api_key = api_keys.get(provider)
+            if not api_key and provider != 'gemini':
+                return Response(
+                    {'error': f'No API key configured for provider: {provider}'},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                )
         
         # Route to appropriate provider
         if provider == 'gemini':
@@ -746,3 +762,65 @@ def _proxy_kira(api_key: str, model: str, messages: list, temperature: float, ma
         'provider': 'kira',
         'tokens': data.get('usage', {}).get('total_tokens', 0),
     })
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def ai_analyze_proxy(request):
+    """
+    Proxy endpoint for AI analysis requests (session analysis, question generation).
+    Uses SESSION_API_KEY for session analysis tasks.
+    Accepts: { messages, temperature, max_tokens, schema_type }
+    Returns: { response, tokens, model }
+    """
+    try:
+        messages = request.data.get('messages', [])
+        temperature = request.data.get('temperature', 0.1)
+        max_tokens = request.data.get('max_tokens', 4000)
+        schema_type = request.data.get('schema_type', 'analysis')  # 'analysis' | 'questions' | 'rapport' | 'metaInsight'
+        
+        if not messages:
+            return Response(
+                {'error': 'messages are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Use SESSION_API_KEY for analysis tasks
+        api_key = os.environ.get('SESSION_API_KEY') or getattr(settings, 'SESSION_API_KEY', '')
+        if not api_key:
+            # Fall back to generic keys
+            api_key = os.environ.get('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', '')
+            if not api_key:
+                api_key = os.environ.get('OPENAI_API_KEY') or getattr(settings, 'OPENAI_API_KEY', '')
+        
+        if not api_key:
+            return Response(
+                {'error': 'No API key configured for analysis tasks'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+        
+        # Determine provider from key
+        from common.services import AIAnalysisService
+        service = AIAnalysisService()
+        provider = service._detect_provider(api_key)
+        
+        # Route to appropriate provider
+        if provider == 'gemini':
+            return _proxy_gemini(api_key, 'gemini-3-flash-preview', messages, temperature, max_tokens)
+        elif provider in ['openrouter', 'openai', 'groq']:
+            return _proxy_openai_compatible(provider, api_key, None, messages, temperature, max_tokens)
+        elif provider == 'anthropic':
+            return _proxy_anthropic(api_key, 'claude-3-5-sonnet-20241022', messages, temperature, max_tokens)
+        elif provider == 'kira':
+            return _proxy_kira(api_key, 'kira-mini-1.0', messages, temperature, max_tokens)
+        else:
+            return Response(
+                {'error': f'Unsupported provider: {provider}'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+            
+    except Exception as e:
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )

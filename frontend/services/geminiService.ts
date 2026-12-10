@@ -13,13 +13,16 @@ interface AIConfig {
 }
 
 // Proxy types
+export type TaskType = 'chat' | 'analyze' | 'generate-result' | 'default';
+
 export interface ProxyChatRequest {
-  provider: AIProvider;
+  provider?: AIProvider;
   model?: string;
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
   temperature?: number;
   max_tokens?: number;
   stream?: boolean;
+  task_type?: TaskType;
 }
 
 export interface ProxyChatResponse {
@@ -288,10 +291,13 @@ class AIService {
     const url = `${this.getApiBaseUrl()}/common/ai/chat/`;
     const headers = await this.getAuthHeaders();
     
+    // Default task_type to 'chat' if not specified
+    const requestBody = { ...request, task_type: request.task_type || 'chat' };
+    
     const response = await fetch(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify(request),
+      body: JSON.stringify(requestBody),
     });
 
     if (!response.ok) {
@@ -306,7 +312,7 @@ class AIService {
     const url = `${this.getApiBaseUrl()}/common/ai/chat/`;
     const headers = await this.getAuthHeaders();
     
-    const streamRequest = { ...request, stream: true };
+    const streamRequest = { ...request, task_type: request.task_type || 'chat', stream: true };
     
     const response = await fetch(url, {
       method: 'POST',
@@ -357,6 +363,27 @@ class AIService {
     } finally {
       reader.releaseLock();
     }
+  }
+
+  // Analyze via proxy (uses SESSION_API_KEY for session analysis tasks)
+  async analyzeViaProxy(request: Omit<ProxyChatRequest, 'task_type'>): Promise<ProxyChatResponse> {
+    const url = `${this.getApiBaseUrl()}/common/ai/analyze/`;
+    const headers = await this.getAuthHeaders();
+    
+    const requestBody = { ...request, task_type: 'analyze' };
+    
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(requestBody),
+    });
+
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      throw new Error(err.error || `Analyze proxy error: ${response.statusText}`);
+    }
+
+    return response.json();
   }
 
   // --- Original direct API methods (kept for backward compatibility) ---
@@ -673,6 +700,35 @@ User Answers: ${formattedQA}`;
   const res = await aiService.generateContent<AnalysisResult>(prompt, SCHEMAS.analysis, role, 0, 'analysis');
   if (res) res.sessionType = sessionType;
   return res || {} as AnalysisResult;
+};
+
+// Analyze via proxy (uses SESSION_API_KEY for session analysis tasks)
+export const analyzeStudentAnswersViaProxy = async (answers: Answer[], sessionType: SessionType, userId?: string): Promise<AnalysisResult> => {
+  const role = getSpecializedRoleInstructions(sessionType);
+  const formattedQA = aiService.summarizeQA(answers);
+  
+  // Get cross-session enhanced context
+  const crossSessionContext = userId ? await crossSessionAnalysis.getEnhancedContext(userId, sessionType) : '';
+
+  const prompt = `Perform a complete professional analysis. 
+  
+Cross-Session Context:
+${crossSessionContext}
+
+User Answers: ${formattedQA}`;
+  
+  const res = await aiService.analyzeViaProxy({
+    messages: [
+      { role: 'system', content: role },
+      { role: 'user', content: prompt }
+    ],
+    temperature: 0.1,
+    max_tokens: 4000,
+  });
+  
+  const analysisResult = res.response as unknown as AnalysisResult;
+  if (analysisResult) analysisResult.sessionType = sessionType;
+  return analysisResult || {} as AnalysisResult;
 };
 
 export const generateMetaInsight = async (result: AnalysisResult, answers: Answer[]): Promise<{ pattern: string, recommendation: string }> => {
