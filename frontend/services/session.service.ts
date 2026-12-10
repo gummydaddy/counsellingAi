@@ -266,6 +266,21 @@ class SessionService {
   }
 
   /**
+   * Generate AI result from existing session data
+   */
+  async generateResult(userId: string, sessionId: string): Promise<CounsellingSession | null> {
+    try {
+      const data = await apiRequest<SessionDetailResponse>(`${SESSIONS_API_BASE}/${sessionId}/generate-result/`, {
+        method: 'POST',
+      });
+      return this.mapSessionDetail(data);
+    } catch (error) {
+      console.warn('Failed to generate result via API, using localStorage:', error);
+      return this.generateResultLocal(userId, sessionId);
+    }
+  }
+
+  /**
    * Extract clinical insights from a completed session
    */
   async extractInsights(sessionId: string): Promise<void> {
@@ -464,6 +479,14 @@ class SessionService {
     crossSessionAnalysis.generateCrossSessionInsights(userId).catch(console.error);
 
     return sessions[index];
+  }
+
+  private generateResultLocal(userId: string, sessionId: string): CounsellingSession | null {
+    // For localStorage fallback, we can't call AI directly
+    // This would need to be handled by the frontend calling analyzeStudentAnswers directly
+    // For now, return null to indicate the fallback isn't available
+    console.warn('generateResultLocal not implemented - requires AI service');
+    return null;
   }
 
   private deleteSessionLocal(userId: string, sessionId: string): boolean {

@@ -293,8 +293,16 @@ class ClinicalInsight(models.Model):
 
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
+        on_delete=models.SET_NULL,
         related_name="clinical_insights",
+        null=True,
+        blank=True,
+    )
+
+    source_session = models.ForeignKey(
+        'CounsellingSession',
+        on_delete=models.SET_NULL,
+        related_name="generated_insights",
         null=True,
         blank=True,
     )
@@ -322,6 +330,7 @@ class ClinicalInsight(models.Model):
             models.Index(fields=['session_type', '-created_at']),
             models.Index(fields=['confidence_score']),
             models.Index(fields=['user', '-created_at']),
+            models.Index(fields=['user', 'session_type', '-created_at']),
         ]
 
     def __str__(self):

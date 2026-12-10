@@ -95,9 +95,10 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], url_path='context/(?P<session_type>[^/.]+)')
     def context(self, request, session_type=None):
         """Get learning context for a session type (used by AI service)."""
+        limit = int(request.query_params.get('limit', 3))
         insights = ClinicalInsight.objects.filter(
             session_type=session_type
-        ).order_by('-confidence_score', '-created_at')[:20]
+        ).order_by('-confidence_score', '-created_at')[:limit]
 
         if not insights.exists():
             return Response({'context': ''})
@@ -116,7 +117,7 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='semantic-search')
     def semantic_search(self, request):
-        """Semantic search using pgvector with fallback for SQLite."""
+        """Semantic search using pgvector (PostgreSQL) or Python fallback (SQLite)."""
         query_embedding = request.data.get('embedding')
         session_type = request.data.get('session_type')
         limit = request.data.get('limit', 5)
@@ -129,11 +130,24 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Use raw SQL for pgvector similarity search
+        # Check database vendor
+        from django.db import connection
+        vendor = connection.vendor  # 'postgresql' or 'sqlite'
+
+        if vendor == 'postgresql':
+            return self._semantic_search_postgresql(
+                query_embedding, session_type, limit, threshold, user_id
+            )
+        else:
+            return self._semantic_search_sqlite(
+                query_embedding, session_type, limit, threshold, user_id
+            )
+
+    def _semantic_search_postgresql(self, query_embedding, session_type, limit, threshold, user_id):
+        """PostgreSQL pgvector similarity search."""
         from django.db import connection
         import struct
 
-        # Convert embedding to binary format for pgvector
         query_vector = struct.pack(f'{len(query_embedding)}f', *query_embedding)
 
         with connection.cursor() as cursor:
@@ -172,6 +186,74 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
                 'confidence_score': row[4],
                 'similarity': float(row[5]),
             })
+
+        return Response({'results': results})
+
+    def _semantic_search_sqlite(self, query_embedding, session_type, limit, threshold, user_id):
+        """SQLite fallback: fetch all embeddings and compute cosine similarity in Python."""
+        from django.db import connection
+        import math
+
+        # Build query to fetch all relevant insights with embeddings
+        sql = '''
+            SELECT id, session_type, pattern, recommendation, confidence_score, embedding
+            FROM common_clinicalinsight
+            WHERE embedding IS NOT NULL
+        '''
+        params = []
+
+        if session_type:
+            sql += ' AND session_type = %s'
+            params.append(session_type)
+
+        if user_id:
+            sql += ' AND user_id = %s'
+            params.append(user_id)
+
+        with connection.cursor() as cursor:
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
+
+        # Compute cosine similarity in Python
+        query_norm = math.sqrt(sum(v * v for v in query_embedding))
+        if query_norm == 0:
+            return Response({'results': []})
+
+        results = []
+        for row in rows:
+            insight_id, stype, pattern, recommendation, confidence_score, embedding_blob = row
+            if not embedding_blob:
+                continue
+
+            # Unpack binary embedding
+            import struct
+            dim = len(embedding_blob) // 4
+            try:
+                embedding = struct.unpack(f'{dim}f', embedding_blob)
+            except struct.error:
+                continue
+
+            # Cosine similarity
+            dot_product = sum(a * b for a, b in zip(query_embedding, embedding))
+            embedding_norm = math.sqrt(sum(v * v for v in embedding))
+            if embedding_norm == 0:
+                continue
+
+            similarity = dot_product / (query_norm * embedding_norm)
+
+            if similarity >= threshold:
+                results.append({
+                    'id': insight_id,
+                    'session_type': stype,
+                    'pattern': pattern,
+                    'recommendation': recommendation,
+                    'confidence_score': confidence_score,
+                    'similarity': float(similarity),
+                })
+
+        # Sort by similarity descending and limit
+        results.sort(key=lambda x: x['similarity'], reverse=True)
+        results = results[:limit]
 
         return Response({'results': results})
 
@@ -320,6 +402,77 @@ class CounsellingSessionViewSet(viewsets.ModelViewSet):
         session.result = result
         session.save()
 
+        return Response(CounsellingSessionSerializer(session).data)
+
+    @action(detail=True, methods=['post'], url_path='generate-result')
+    def generate_result(self, request, pk=None):
+        """Generate AI analysis result from existing session data."""
+        session = self.get_object()
+        
+        # Validate session has required data
+        if not session.assessment_answers:
+            return Response(
+                {'error': 'No assessment answers found. Cannot generate result.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Convert stored answers to format expected by AI service
+        answers = [
+            {'questionText': a.get('questionText', ''), 'userResponse': a.get('userResponse', '')}
+            for a in session.assessment_answers
+        ]
+        
+        # Call AI analysis
+        try:
+            from common.services import analyze_session_answers
+            result = analyze_session_answers(answers, session.session_type, str(session.user_id) if session.user_id else None)
+        except Exception as e:
+            return Response(
+                {'error': f'AI analysis failed: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+        
+        # Generate title based on result
+        type_labels = {
+            'school': 'Academic',
+            'medical': 'Medical',
+            'psychological': 'Psychological',
+            'career': 'Career',
+            'relationship': 'Relationship',
+        }
+        label = type_labels.get(session.session_type, session.session_type)
+        from datetime import datetime
+        date = datetime.now().strftime('%b %d')
+        archetype = result.get('archetype', '') if isinstance(result, dict) else ''
+        archetype_str = f' — {archetype}' if archetype else ''
+        session.title = f'{label} Session{archetype_str} ({date})'
+        
+        session.status = 'completed'
+        session.current_step = 'RESULTS'
+        session.analysis_completed = True
+        session.last_error = None
+        session.error_step = None
+        session.result = result
+        session.save()
+        
+        # Trigger insight extraction and cross-session analysis asynchronously
+        try:
+            from common.tasks import extract_insights_task
+            extract_insights_task.delay(str(session.id))
+        except ImportError:
+            # Celery not configured, run synchronously
+            try:
+                from common.services import InsightExtractionService
+                InsightExtractionService.extract_from_session(session)
+            except Exception:
+                pass
+        
+        try:
+            from common.services import CrossSessionAnalysisService
+            CrossSessionAnalysisService.update_user_embedding(str(session.user_id), session)
+        except Exception:
+            pass
+        
         return Response(CounsellingSessionSerializer(session).data)
 
 

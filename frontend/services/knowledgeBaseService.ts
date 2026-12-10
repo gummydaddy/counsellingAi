@@ -104,7 +104,8 @@ const DjangoBackendProvider: DataProvider = {
 
   async getContext(sessionType: string): Promise<string> {
     try {
-      const response = await fetch(`${INSIGHTS_API_BASE}/insights/context/${sessionType}/`);
+      // Limit to top 3 insights by confidence score
+      const response = await fetch(`${INSIGHTS_API_BASE}/insights/context/${sessionType}/?limit=3`);
       if (!response.ok) throw new Error('Failed to fetch context');
       const data = await response.json();
       return data.context || '';
@@ -167,7 +168,10 @@ const LocalStorageProvider: DataProvider = {
   getContext: async (sessionType: string): Promise<string> => {
     const data = localStorage.getItem(STORAGE_KEY);
     const insights: ClinicalInsight[] = data ? JSON.parse(data) : [];
-    const relevant = insights.filter(i => i.sessionType === sessionType);
+    const relevant = insights
+      .filter(i => i.sessionType === sessionType)
+      .sort((a, b) => (b.confidenceScore || 0) - (a.confidenceScore || 0))
+      .slice(0, 3); // Limit to top 3 by confidence score
     
     if (relevant.length === 0) return "";
 
@@ -242,5 +246,35 @@ export const KnowledgeBaseService = {
   // Semantic search with user filtering
   semanticSearch: async (embedding: number[], sessionType?: string, limit = 5, threshold = 0.7, userId?: string): Promise<SemanticSearchResult[]> => {
     return CurrentProvider.semanticSearch(embedding, sessionType, limit, threshold, userId);
+  },
+
+  // NEW: Semantic search with query text - generates embedding and returns formatted context
+  semanticSearchWithQuery: async (query: string, sessionType?: string, limit = 3, threshold = 0.7, userId?: string): Promise<{ context: string; sources: string[] }> => {
+    try {
+      const { embeddingService } = await import('./embeddingService.ts');
+      const { embedding } = await embeddingService.generateEmbedding(query);
+      const results = await CurrentProvider.semanticSearch(embedding, sessionType, limit, threshold, userId);
+      
+      if (results.length === 0) {
+        return { context: '', sources: [] };
+      }
+      
+      const context = `
+RELEVANT CLINICAL KNOWLEDGE (Semantic Search):
+${results.map((r, i) => `${i + 1}. [${r.sessionType}] ${r.pattern} → ${r.recommendation} (similarity: ${(r.similarity * 100).toFixed(1)}%)`).join('\n')}
+`;
+      
+      return { 
+        context, 
+        sources: ['Clinical Knowledge Base (Semantic)'] 
+      };
+    } catch (error) {
+      console.warn('Semantic search failed, falling back to getLearningContext:', error);
+      const fallbackContext = await CurrentProvider.getContext(sessionType || 'general');
+      return { 
+        context: fallbackContext ? `\n\nRELEVANT CLINICAL KNOWLEDGE:\n${fallbackContext}\n` : '', 
+        sources: ['Clinical Knowledge Base'] 
+      };
+    }
   },
 };
