@@ -47,6 +47,19 @@ class SubscriptionPlan(models.Model):
 
     priority_support = models.BooleanField(default=False)
 
+    # AI usage quotas (fall back to settings defaults when unset)
+    ai_requests_per_period = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="Max AI requests per billing period for members of this plan.",
+    )
+
+    ai_tokens_per_period = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="Max AI tokens per billing period for members of this plan.",
+    )
+
     is_active = models.BooleanField(default=True)
 
     created_at = models.DateTimeField(auto_now_add=True)

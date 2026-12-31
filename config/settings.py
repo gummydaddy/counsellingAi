@@ -182,12 +182,30 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
     ),
+    'DEFAULT_THROTTLE_CLASSES': (
+        'rest_framework.throttling.ScopedRateThrottle',
+        'common.throttles.SubscriptionQuotaThrottle',
+    ),
+    'DEFAULT_THROTTLE_RATES': {
+        'ai_chat': '30/min',
+        'ai_operation': '60/min',
+        'ai_analysis': '10/min',
+    },
     'DEFAULT_RENDERER_CLASSES': (
         'rest_framework.renderers.JSONRenderer',
     ),
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 100,
 }
+
+# AI gateway configuration (server-side keys only)
+AI_PROVIDER_ORDER = os.environ.get(
+    'AI_PROVIDER_ORDER', 'gemini,openrouter,openai,groq,anthropic,kira'
+).split(',')
+AI_REQUEST_TIMEOUT = int(os.environ.get('AI_REQUEST_TIMEOUT', '60'))
+AI_MAX_TOKENS = int(os.environ.get('AI_MAX_TOKENS', '3000'))
+AI_DEFAULT_REQUESTS_PER_PERIOD = int(os.environ.get('AI_DEFAULT_REQUESTS_PER_PERIOD', '100'))
+AI_DEFAULT_TOKENS_PER_PERIOD = int(os.environ.get('AI_DEFAULT_TOKENS_PER_PERIOD', '200000'))
 
 # Simple JWT configuration
 SIMPLE_JWT = {

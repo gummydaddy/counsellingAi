@@ -26,7 +26,6 @@ class ClinicalInsightViewSet(viewsets.ModelViewSet):
 
     queryset = ClinicalInsight.objects.all()
     serializer_class = ClinicalInsightSerializer
-    permission_classes = []  # Adjust for production
     filter_backends = [filters.OrderingFilter, filters.SearchFilter]
     search_fields = ['pattern', 'recommendation']
     ordering_fields = ['created_at', 'confidence_score', 'usage_count']
@@ -270,7 +269,6 @@ class CounsellingSessionViewSet(viewsets.ModelViewSet):
     """ViewSet for CounsellingSession model."""
 
     queryset = CounsellingSession.objects.all()
-    permission_classes = []  # Adjust for production
     filter_backends = [filters.OrderingFilter, filters.SearchFilter]
     ordering_fields = ['created_at', 'updated_at', 'status']
     ordering = ['-updated_at']
@@ -476,273 +474,169 @@ class CounsellingSessionViewSet(viewsets.ModelViewSet):
         return Response(CounsellingSessionSerializer(session).data)
 
 
-@api_view(['POST'])
-@permission_classes([AllowAny])
-def ai_chat_proxy(request):
-    """
-    Proxy endpoint for AI chat requests to avoid CORS issues.
-    Accepts: { provider, model, messages, context, temperature, max_tokens }
-    Returns: { response, tokens, model }
-    Handles: OpenAI, OpenRouter, Anthropic, Kira AI, Google Gemini
-    """
+
+# ---------------------------------------------------------------------------
+# Authenticated AI gateway views (all LLM traffic goes through common.ai_gateway)
+# ---------------------------------------------------------------------------
+
+import re as _re
+
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.decorators import throttle_classes
+
+from common.ai_gateway import run_chat, run_operation
+from common.throttles import SubscriptionQuotaThrottle, record_tokens, get_quota_remaining
+
+AI_MAX_MESSAGES = 40
+AI_MAX_MESSAGE_CHARS = 8000
+AI_MAX_TOTAL_CHARS = 20000
+AI_MAX_PAYLOAD_BYTES = 200000
+ALLOWED_OPERATIONS = {'questions', 'rapport', 'deep_dive', 'analysis', 'meta_insight'}
+ALLOWED_SESSION_TYPES = {'school', 'medical', 'psychological', 'career', 'relationship'}
+
+
+def _payload_too_large(request) -> bool:
     try:
-        provider = request.data.get('provider', 'gemini')
-        model = request.data.get('model')
-        messages = request.data.get('messages', [])
-        temperature = request.data.get('temperature', 0.7)
-        max_tokens = request.data.get('max_tokens', 2000)
-        stream = request.data.get('stream', False)
-        
-        if not messages:
-            return Response(
-                {'error': 'messages are required'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # Get API keys from environment
-        api_keys = {
-            'gemini': os.environ.get('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', ''),
-            'openrouter': os.environ.get('OPENROUTER_API_KEY') or getattr(settings, 'OPENROUTER_API_KEY', ''),
-            'openai': os.environ.get('OPENAI_API_KEY') or getattr(settings, 'OPENAI_API_KEY', ''),
-            'anthropic': os.environ.get('ANTHROPIC_API_KEY') or getattr(settings, 'ANTHROPIC_API_KEY', ''),
-            'groq': os.environ.get('GROQ_API_KEY') or getattr(settings, 'GROQ_API_KEY', ''),
-            'kira': os.environ.get('KIRA_API_KEY') or getattr(settings, 'KIRA_API_KEY', ''),
-        }
-        
-        api_key = api_keys.get(provider)
-        if not api_key and provider != 'gemini':
-            return Response(
-                {'error': f'No API key configured for provider: {provider}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
-        
-        # Route to appropriate provider
-        if provider == 'gemini':
-            return _proxy_gemini(api_key, model or 'gemini-3-flash-preview', messages, temperature, max_tokens)
-        elif provider in ['openrouter', 'openai', 'groq']:
-            return _proxy_openai_compatible(provider, api_key, model, messages, temperature, max_tokens)
-        elif provider == 'anthropic':
-            return _proxy_anthropic(api_key, model or 'claude-3-5-sonnet-20241022', messages, temperature, max_tokens)
-        elif provider == 'kira':
-            return _proxy_kira(api_key, model or 'kira-mini-1.0', messages, temperature, max_tokens)
-        else:
-            return Response(
-                {'error': f'Unsupported provider: {provider}'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-            
-    except Exception as e:
-        return Response(
-            {'error': str(e)},
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR
-        )
+        return len(request.body or b'') > AI_MAX_PAYLOAD_BYTES
+    except Exception:
+        return False
 
 
-def _proxy_gemini(api_key: str, model: str, messages: list, temperature: float, max_tokens: int):
-    """Proxy request to Google Gemini API."""
-    if not api_key:
-        return Response(
-            {'error': 'Gemini API key not configured'},
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR
-        )
-    
-    # Convert messages to Gemini format
-    system_instruction = ''
-    contents = []
-    
+def _clean_messages(messages):
+    if not isinstance(messages, list) or not messages:
+        return None, 'messages are required'
+    if len(messages) > AI_MAX_MESSAGES:
+        return None, f'too many messages (max {AI_MAX_MESSAGES})'
+    clean = []
+    total = 0
     for msg in messages:
-        if msg.get('role') == 'system':
-            system_instruction = msg.get('content', '')
-        else:
-            role = 'user' if msg.get('role') == 'user' else 'model'
-            contents.append({
-                'role': role,
-                'parts': [{'text': msg.get('content', '')}]
-            })
-    
-    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
-    
-    payload = {
-        'contents': contents,
-        'generationConfig': {
-            'temperature': temperature,
-            'maxOutputTokens': max_tokens,
-        }
-    }
-    
-    if system_instruction:
-        payload['systemInstruction'] = {'parts': [{'text': system_instruction}]}
-    
-    response = requests.post(url, json=payload, timeout=60)
-    
-    if not response.ok:
-        return Response(
-            {'error': f'Gemini API error: {response.status_code} - {response.text}'},
-            status=status.HTTP_502_BAD_GATEWAY
+        if not isinstance(msg, dict):
+            return None, 'invalid message'
+        role = msg.get('role')
+        if role not in ('user', 'assistant'):
+            continue
+        content = msg.get('content')
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if len(content) > AI_MAX_MESSAGE_CHARS:
+            return None, f'message too long (max {AI_MAX_MESSAGE_CHARS} chars)'
+        total += len(content)
+        if total > AI_MAX_TOTAL_CHARS:
+            return None, f'total message length too large (max {AI_MAX_TOTAL_CHARS} chars)'
+        clean.append({'role': role, 'content': content})
+    if not clean:
+        return None, 'no valid user/assistant messages'
+    return clean, None
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+@throttle_classes([ScopedRateThrottle, SubscriptionQuotaThrottle])
+def ai_chat_proxy(request):
+    """Authenticated AI chat endpoint. Ignores client provider/model."""
+    if _payload_too_large(request):
+        return Response({'error': 'Payload too large'}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+
+    messages, error = _clean_messages(request.data.get('messages', []))
+    if error:
+        return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
+
+    session_type = request.data.get('session_type')
+    if session_type and session_type not in ALLOWED_SESSION_TYPES:
+        session_type = None
+
+    try:
+        result, meta = run_chat(
+            messages, user=request.user, session_type=session_type, return_meta=True
         )
-    
-    data = response.json()
-    text = data.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', '')
-    
+    except Exception as exc:
+        return Response({'error': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+    record_tokens(request.user, meta.get('tokens', 0))
     return Response({
-        'response': text,
-        'model': model,
-        'provider': 'gemini',
-        'tokens': data.get('usageMetadata', {}).get('totalTokenCount', 0),
+        'response': result.get('response', ''),
+        'model': meta.get('model', ''),
+        'provider': meta.get('provider', ''),
+        'tokens': meta.get('tokens', 0),
+        'quota': get_quota_remaining(request.user),
     })
 
 
-def _proxy_openai_compatible(provider: str, api_key: str, model: str, messages: list, temperature: float, max_tokens: int):
-    """Proxy request to OpenAI-compatible APIs (OpenRouter, OpenAI, Groq)."""
-    if not api_key:
-        return Response(
-            {'error': f'{provider} API key not configured'},
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+ai_chat_proxy.cls.throttle_scope = 'ai_chat'
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+@throttle_classes([ScopedRateThrottle, SubscriptionQuotaThrottle])
+def ai_operation(request):
+    """Run a named AI operation. Client never selects provider or model."""
+    if _payload_too_large(request):
+        return Response({'error': 'Payload too large'}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+
+    operation = request.data.get('operation')
+    if operation not in ALLOWED_OPERATIONS:
+        return Response({'error': 'unsupported operation'}, status=status.HTTP_400_BAD_REQUEST)
+
+    session_type = request.data.get('session_type')
+    if session_type not in ALLOWED_SESSION_TYPES:
+        return Response({'error': 'invalid session_type'}, status=status.HTTP_400_BAD_REQUEST)
+
+    payload = request.data.get('payload') or {}
+    if not isinstance(payload, dict):
+        return Response({'error': 'payload must be an object'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        result, meta = run_operation(
+            operation, payload, user=request.user, session_type=session_type, return_meta=True
         )
-    
-    base_urls = {
-        'openrouter': 'https://openrouter.ai/api/v1',
-        'openai': 'https://api.openai.com/v1',
-        'groq': 'https://api.groq.com/openai/v1',
-    }
-    
-    default_models = {
-        'openrouter': 'google/gemini-flash-1.5',
-        'openai': 'gpt-4o',
-        'groq': 'llama-3.3-70b-versatile',
-    }
-    
-    url = f'{base_urls[provider]}/chat/completions'
-    
-    headers = {
-        'Authorization': f'Bearer {api_key}',
-        'Content-Type': 'application/json',
-    }
-    
-    if provider == 'openrouter':
-        headers['HTTP-Referer'] = 'https://mindpath.app'
-        headers['X-Title'] = 'MindPath AI'
-    
+    except Exception as exc:
+        return Response({'error': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+    record_tokens(request.user, meta.get('tokens', 0))
+    return Response(result)
+
+
+ai_operation.cls.throttle_scope = 'ai_operation'
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+@throttle_classes([ScopedRateThrottle, SubscriptionQuotaThrottle])
+def ai_session_operation(request, session_id, operation):
+    """Run an AI operation against a session the requesting user owns."""
+    if operation not in ALLOWED_OPERATIONS:
+        return Response({'error': 'unsupported operation'}, status=status.HTTP_400_BAD_REQUEST)
+    if _payload_too_large(request):
+        return Response({'error': 'Payload too large'}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+
+    try:
+        session = CounsellingSession.objects.get(id=session_id, user=request.user)
+    except CounsellingSession.DoesNotExist:
+        return Response({'error': 'session not found'}, status=status.HTTP_404_NOT_FOUND)
+
     payload = {
-        'model': model or default_models[provider],
-        'messages': messages,
-        'temperature': temperature,
-        'max_tokens': max_tokens,
+        'answers': session.assessment_answers or [],
+        'counselor_notes': session.counselor_notes,
+        'mcq_answers': session.mcq_answers or [],
     }
-    
-    response = requests.post(url, json=payload, headers=headers, timeout=60)
-    
-    if not response.ok:
-        return Response(
-            {'error': f'{provider} API error: {response.status_code} - {response.text}'},
-            status=status.HTTP_502_BAD_GATEWAY
+    extra = request.data.get('payload') if isinstance(request.data, dict) else None
+    if isinstance(extra, dict):
+        payload.update(extra)
+
+    try:
+        result, meta = run_operation(
+            operation,
+            payload,
+            user=request.user,
+            session_type=session.session_type,
+            return_meta=True,
         )
-    
-    data = response.json()
-    text = data.get('choices', [{}])[0].get('message', {}).get('content', '')
-    
-    return Response({
-        'response': text,
-        'model': data.get('model', model or default_models[provider]),
-        'provider': provider,
-        'tokens': data.get('usage', {}).get('total_tokens', 0),
-    })
+    except Exception as exc:
+        return Response({'error': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+    record_tokens(request.user, meta.get('tokens', 0))
+    return Response(result)
 
 
-def _proxy_anthropic(api_key: str, model: str, messages: list, temperature: float, max_tokens: int):
-    """Proxy request to Anthropic API."""
-    if not api_key:
-        return Response(
-            {'error': 'Anthropic API key not configured'},
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR
-        )
-    
-    # Convert messages to Anthropic format
-    system = ''
-    anthropic_messages = []
-    
-    for msg in messages:
-        if msg.get('role') == 'system':
-            system = msg.get('content', '')
-        else:
-            anthropic_messages.append({
-                'role': msg.get('role'),
-                'content': msg.get('content', '')
-            })
-    
-    url = 'https://api.anthropic.com/v1/messages'
-    
-    headers = {
-        'x-api-key': api_key,
-        'anthropic-version': '2023-06-01',
-        'content-type': 'application/json',
-    }
-    
-    payload = {
-        'model': model,
-        'max_tokens': max_tokens,
-        'temperature': temperature,
-        'messages': anthropic_messages,
-    }
-    
-    if system:
-        payload['system'] = system
-    
-    response = requests.post(url, json=payload, headers=headers, timeout=60)
-    
-    if not response.ok:
-        return Response(
-            {'error': f'Anthropic API error: {response.status_code} - {response.text}'},
-            status=status.HTTP_502_BAD_GATEWAY
-        )
-    
-    data = response.json()
-    text = data.get('content', [{}])[0].get('text', '')
-    
-    return Response({
-        'response': text,
-        'model': model,
-        'provider': 'anthropic',
-        'tokens': data.get('usage', {}).get('output_tokens', 0) + data.get('usage', {}).get('input_tokens', 0),
-    })
-
-
-def _proxy_kira(api_key: str, model: str, messages: list, temperature: float, max_tokens: int):
-    """Proxy request to Kira AI API."""
-    if not api_key:
-        return Response(
-            {'error': 'Kira AI API key not configured'},
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR
-        )
-    
-    url = 'https://kiraai.vn/api/v1/chat/completions'
-    
-    headers = {
-        'Authorization': f'Bearer {api_key}',
-        'Content-Type': 'application/json',
-    }
-    
-    payload = {
-        'model': model,
-        'messages': messages,
-        'temperature': temperature,
-        'max_tokens': max_tokens,
-    }
-    
-    response = requests.post(url, json=payload, headers=headers, timeout=60)
-    
-    if not response.ok:
-        return Response(
-            {'error': f'Kira AI error: {response.status_code} - {response.text}'},
-            status=status.HTTP_502_BAD_GATEWAY
-        )
-    
-    data = response.json()
-    text = data.get('choices', [{}])[0].get('message', {}).get('content', '')
-    
-    return Response({
-        'response': text,
-        'model': model,
-        'provider': 'kira',
-        'tokens': data.get('usage', {}).get('total_tokens', 0),
-    })
+ai_session_operation.cls.throttle_scope = 'ai_operation'

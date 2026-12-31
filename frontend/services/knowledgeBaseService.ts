@@ -11,8 +11,15 @@ const STORAGE_KEY = 'mindpath_global_knowledge';
 // API base URL - configurable via VITE_API_BASE_URL env var
 // Development: '/api' (proxied to localhost:8000) - insights at '/api/common/insights/'
 // Production (Vercel): 'https://your-backend.onrender.com/api' - insights at '/api/common/insights/'
+import { authService } from './auth.service.ts';
+
 const API_BASE = (import.meta as any).env?.VITE_API_BASE_URL || 'http://localhost:8000/api';
 const INSIGHTS_API_BASE = `${API_BASE}/common`;
+
+const authHeaders = (): Record<string, string> => {
+  const token = authService.getAccessToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+};
 
 export interface ClinicalInsight {
   id?: string;
@@ -50,7 +57,7 @@ interface DataProvider {
 const DjangoBackendProvider: DataProvider = {
   async getInsights(): Promise<ClinicalInsight[]> {
     try {
-      const response = await fetch(`${INSIGHTS_API_BASE}/insights/`);
+      const response = await fetch(`${INSIGHTS_API_BASE}/insights/`, { headers: authHeaders() });
       if (!response.ok) throw new Error('Failed to fetch insights');
       const data = await response.json();
       // Handle paginated response
@@ -75,7 +82,7 @@ const DjangoBackendProvider: DataProvider = {
     try {
       const response = await fetch(`${INSIGHTS_API_BASE}/insights/`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({
           session_type: insight.sessionType,
           pattern: insight.pattern,
@@ -93,7 +100,7 @@ const DjangoBackendProvider: DataProvider = {
 
   async getStats(): Promise<{ totalSessionsLearned: number; experienceLevel: string }> {
     try {
-      const response = await fetch(`${INSIGHTS_API_BASE}/insights/stats/`);
+      const response = await fetch(`${INSIGHTS_API_BASE}/insights/stats/`, { headers: authHeaders() });
       if (!response.ok) throw new Error('Failed to fetch stats');
       return await response.json();
     } catch (error) {
@@ -105,7 +112,7 @@ const DjangoBackendProvider: DataProvider = {
   async getContext(sessionType: string): Promise<string> {
     try {
       // Limit to top 3 insights by confidence score
-      const response = await fetch(`${INSIGHTS_API_BASE}/insights/context/${sessionType}/?limit=3`);
+      const response = await fetch(`${INSIGHTS_API_BASE}/insights/context/${sessionType}/?limit=3`, { headers: authHeaders() });
       if (!response.ok) throw new Error('Failed to fetch context');
       const data = await response.json();
       return data.context || '';
@@ -127,7 +134,7 @@ const DjangoBackendProvider: DataProvider = {
 
       const response = await fetch(`${INSIGHTS_API_BASE}/insights/semantic-search/`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify(body),
       });
       if (!response.ok) throw new Error('Semantic search failed');
